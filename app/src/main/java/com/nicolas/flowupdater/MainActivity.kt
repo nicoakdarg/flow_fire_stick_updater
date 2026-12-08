@@ -315,7 +315,7 @@ class MainActivity : AppCompatActivity() {
                         totalRead += bytesRead
                         if (contentLength > 0) {
                             val pct = ((totalRead * 100) / contentLength).toInt()
-                            launch(Dispatchers.Main) { progressBar.progress = pct }
+                            runOnUiThread { progressBar.progress = pct }
                         }
                     }
                 }
