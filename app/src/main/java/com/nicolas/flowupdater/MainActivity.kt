@@ -483,7 +483,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
         private fun fetchFromOpenCatalog(candidates: List<String>): List<FlowRelease> {
         val list = mutableListOf<FlowRelease>()
         for (pkg in candidates) {
@@ -556,8 +555,7 @@ class MainActivity : AppCompatActivity() {
                     if (f != null) Pair(f, inspectPackageArchive(f)) else null
                 }
             } else {
-                // Estrategia multi-nivel: 1) WebView + OkHttp, 2) Reintento WebView + DownloadManager nativo
-                txtStatus.text = "Resolviendo enlace en ${release.source} (Paso 1/2)..."
+                txtStatus.text = "Resolviendo enlace en ${release.source}..."
                 val captured1 = withTimeoutOrNull(35_000L) { captureDownloadViaBrowser(release.targetUrl) }
 
                 var resolved: Pair<File, PackageKind>? = null
@@ -575,7 +573,6 @@ class MainActivity : AppCompatActivity() {
                         } else null
                     }
 
-                    // Fallback Nivel 3: DownloadManager nativo de Android con las mismas cookies y User-Agent
                     if (resolved == null) {
                         txtStatus.text = "Reintentando descarga con motor nativo del sistema..."
                         resolved = withContext(Dispatchers.IO) {
@@ -601,7 +598,6 @@ class MainActivity : AppCompatActivity() {
 
             val (packageFile, packageKind) = validDownload
 
-            // Solo desinstalación previa cuando ya tenemos el paquete nuevo 100% íntegro y verificado
             val installed = getInstalledFlowPackage()
             if (installed != null) {
                 txtStatus.text = "Paquete listo. Confirma desinstalar versión anterior..."
@@ -782,39 +778,28 @@ class MainActivity : AppCompatActivity() {
     private fun installSplitBundle(bundleFile: File) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                withContext(Dispatchers.Main) {
-                    txtStatus.text = "Extrayendo y ordenando APKs compatibles..."
-                }
+                withContext(Dispatchers.Main) { txtStatus.text = "Extrayendo paquetes del bundle..." }
                 val extractDir = File(cacheDir, "updates/extracted").apply {
                     deleteRecursively()
                     mkdirs()
                 }
-                val supportedAbis = Build.SUPPORTED_ABIS.map { it.replace("-", "_") }
-                val allAbis = listOf("armeabi_v7a", "arm64_v8a", "x86", "x86_64")
                 val baseApks = mutableListOf<File>()
                 val splitApks = mutableListOf<File>()
+                val allEntries = mutableListOf<String>()
 
                 ZipInputStream(bundleFile.inputStream()).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
+                        allEntries.add(entry.name)
                         if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
                             val fileName = File(entry.name).name
                             val outApk = File(extractDir, fileName)
                             FileOutputStream(outApk).use { zis.copyTo(it) }
-
                             val lower = fileName.lowercase()
-                            val matchedAbi = allAbis.firstOrNull { lower.contains(it) }
-                            val isAbiCompatible = matchedAbi == null || supportedAbis.any { it.equals(matchedAbi, ignoreCase = true) }
-
-                            if (isAbiCompatible && inspectPackageArchive(outApk) == PackageKind.SINGLE_APK) {
-                                // El APK base siempre va primero en la sesión de PackageInstaller
-                                if (!lower.startsWith("config.") && !lower.contains("split_config")) {
-                                    baseApks.add(outApk)
-                                } else {
-                                    splitApks.add(outApk)
-                                }
+                            if (!lower.startsWith("config.") && !lower.contains("split_config")) {
+                                baseApks.add(outApk)
                             } else {
-                                outApk.delete()
+                                splitApks.add(outApk)
                             }
                         }
                         entry = zis.nextEntry
@@ -825,16 +810,13 @@ class MainActivity : AppCompatActivity() {
                 if (orderedApks.isEmpty()) {
                     cleanTempUpdates()
                     withContext(Dispatchers.Main) {
-                        txtStatus.text = "Bundle sin APKs compatibles para este Fire Stick. Temporales limpiados."
+                        txtStatus.text = "Sin APKs internos. Contenido: ${allEntries.take(5)}"
                     }
                     return@launch
                 }
 
-                // Si solo hay un APK base sin splits, usar el instalador estándar directo
                 if (orderedApks.size == 1) {
-                    withContext(Dispatchers.Main) {
-                        installSingleApk(orderedApks.first())
-                    }
+                    withContext(Dispatchers.Main) { installSingleApk(orderedApks.first()) }
                     return@launch
                 }
 
@@ -851,7 +833,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-
                 cleanTempUpdates()
 
                 val callbackIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
@@ -859,17 +840,13 @@ class MainActivity : AppCompatActivity() {
                     addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 val pendingIntent = PendingIntent.getActivity(
-                    this@MainActivity,
-                    sessionId,
-                    callbackIntent,
+                    this@MainActivity, sessionId, callbackIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
                 )
                 session.commit(pendingIntent.intentSender)
             } catch (e: Exception) {
                 cleanTempUpdates()
-                withContext(Dispatchers.Main) {
-                    txtStatus.text = "Error instalando bundle: ${e.message}"
-                }
+                withContext(Dispatchers.Main) { txtStatus.text = "Error: ${e.message}" }
             }
         }
     }
