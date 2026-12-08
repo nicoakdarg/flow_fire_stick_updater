@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.*
@@ -22,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -29,16 +31,26 @@ import org.json.JSONTokener
 import org.jsoup.Jsoup
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.resume
 
 data class FlowRelease(
     val versionName: String,
+    val releaseDate: String,
+    val dateSortKey: Long,
     val source: String,
     val targetUrl: String,
     val fallbackUrl: String? = null,
     val isDirectDownload: Boolean = false
+)
+
+data class CapturedDownload(
+    val url: String,
+    val userAgent: String,
+    val cookies: String,
+    val referer: String
 )
 
 class MainActivity : AppCompatActivity() {
@@ -63,8 +75,9 @@ class MainActivity : AppCompatActivity() {
 
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .followSslRedirects(true)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -172,6 +185,7 @@ class MainActivity : AppCompatActivity() {
             settings.userAgentString = fireTvUserAgent
         }
         CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(activeWebView, true)
 
         headerRow.addView(title)
         headerRow.addView(activeWebView)
@@ -183,7 +197,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnRefresh = Button(this).apply {
-            text = "Buscar últimas versiones"
+            text = "Buscar últimas 10 versiones"
             isFocusable = true
             setOnClickListener { fetchLatestVersions() }
         }
@@ -265,8 +279,71 @@ class MainActivity : AppCompatActivity() {
         return score
     }
 
+    private fun parseReleaseDate(rawDate: String): Pair<String, Long> {
+        val clean = rawDate.trim()
+        if (clean.isEmpty()) return Pair("Fecha s/d", 0L)
+
+        // 1. Formato ISO: YYYY-MM-DD (ej. 2026-11-28 o 2026-11-28T14:30:00Z)
+        Regex("""(\d{4})-(\d{1,2})-(\d{1,2})""").find(clean)?.let { m ->
+            val y = m.groupValues[1].toLong()
+            val mo = m.groupValues[2].toLong()
+            val d = m.groupValues[3].toLong()
+            val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
+            return Pair(label, y * 10000L + mo * 100L + d)
+        }
+
+        val monthMap = mapOf(
+            "jan" to 1L, "ene" to 1L, "january" to 1L, "enero" to 1L,
+            "feb" to 2L, "february" to 2L, "febrero" to 2L,
+            "mar" to 3L, "march" to 3L, "marzo" to 3L,
+            "apr" to 4L, "abr" to 4L, "april" to 4L, "abril" to 4L,
+            "may" to 5L, "mayo" to 5L,
+            "jun" to 6L, "june" to 6L, "junio" to 6L,
+            "jul" to 7L, "july" to 7L, "julio" to 7L,
+            "aug" to 8L, "ago" to 8L, "august" to 8L, "agosto" to 8L,
+            "sep" to 9L, "sept" to 9L, "september" to 9L, "septiembre" to 9L,
+            "oct" to 10L, "october" to 10L, "octubre" to 10L,
+            "nov" to 11L, "november" to 11L, "noviembre" to 11L,
+            "dec" to 12L, "dic" to 12L, "december" to 12L, "diciembre" to 12L
+        )
+
+        // 2. Formato texto inglés/español: "Nov 28, 2026" o "November 28, 2026"
+        Regex("""([A-Za-zñÑ]{3,10})\.?\s+(\d{1,2}),?\s+(\d{4})""").find(clean)?.let { m ->
+            val mo = monthMap[m.groupValues[1].lowercase(Locale.US)]
+            val d = m.groupValues[2].toLongOrNull()
+            val y = m.groupValues[3].toLongOrNull()
+            if (mo != null && d != null && y != null) {
+                val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
+                return Pair(label, y * 10000L + mo * 100L + d)
+            }
+        }
+
+        // 3. Formato "28 nov 2026" o "28 de nov de 2026"
+        Regex("""(\d{1,2})\s+(?:de\s+)?([A-Za-zñÑ]{3,10})\.?\s+(?:de\s+)?(\d{4})""").find(clean)?.let { m ->
+            val d = m.groupValues[1].toLongOrNull()
+            val mo = monthMap[m.groupValues[2].lowercase(Locale.US)]
+            val y = m.groupValues[3].toLongOrNull()
+            if (mo != null && d != null && y != null) {
+                val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
+                return Pair(label, y * 10000L + mo * 100L + d)
+            }
+        }
+
+        // 4. Formato numérico DD/MM/YYYY
+        Regex("""(\d{1,2})/(\d{1,2})/(\d{4})""").find(clean)?.let { m ->
+            val d = m.groupValues[1].toLong()
+            val mo = m.groupValues[2].toLong()
+            val y = m.groupValues[3].toLong()
+            val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
+            return Pair(label, y * 10000L + mo * 100L + d)
+        }
+
+        return Pair("Fecha s/d", 0L)
+    }
+
     private suspend fun loadHtmlViaWebView(targetUrl: String): String =
         suspendCancellableCoroutine { cont ->
+            activeWebView.setDownloadListener(null)
             activeWebView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     lifecycleScope.launch {
@@ -289,7 +366,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetchLatestVersions() {
         lifecycleScope.launch {
-            txtStatus.text = "Buscando últimas versiones en múltiples fuentes..."
+            txtStatus.text = "Buscando últimas 10 versiones en múltiples fuentes..."
             listContainer.removeAllViews()
             progressBar.progress = 0
 
@@ -303,7 +380,7 @@ class MainActivity : AppCompatActivity() {
             }
             results.addAll(repoReleases)
 
-            // 2. APKPure (máximo 4 para dejar lugar a APKMirror)
+            // 2. APKPure (hasta 6 versiones para nutrir el Top 10)
             txtStatus.text = "Consultando APKPure..."
             val apkPureUrls = listOf(
                 "https://apkpure.com/es/flow-android-tv/ar.com.flow.androidtv/versions",
@@ -311,27 +388,42 @@ class MainActivity : AppCompatActivity() {
             )
             var apkPureCount = 0
             for (url in apkPureUrls) {
-                if (apkPureCount >= 4) break
+                if (apkPureCount >= 6) break
                 val html = loadHtmlViaWebView(url)
                 if (html.isNotEmpty()) {
                     val doc = Jsoup.parse(html, "https://apkpure.com")
-                    val items = doc.select("a.ver_download_link, ul.ver-wrap li a, a[data-dt-version]")
+                    val items = doc.select("ul.ver-wrap li, a.ver_download_link, a[data-dt-version]")
                     for (el in items) {
-                        val rawVer = el.attr("data-dt-version").ifEmpty {
-                            el.select(".ver-item-n").text().ifEmpty { el.text().trim() }
+                        val linkEl = if (el.tagName() == "a") el else el.selectFirst("a") ?: continue
+                        val rawVer = linkEl.attr("data-dt-version").ifEmpty {
+                            el.select(".ver-item-n").text().ifEmpty { linkEl.text().trim() }
                         }
                         val cleanVer = extractNumericVersion(rawVer)
-                        val href = el.absUrl("href")
+                        val href = linkEl.absUrl("href")
+
+                        val rawDate = el.select(".ver-item-t, .update-on, span.date").text()
+                            .ifEmpty { el.text() }
+                        val (dateLabel, dateKey) = parseReleaseDate(rawDate)
+
                         if (cleanVer.isNotEmpty() && href.isNotEmpty() && results.none { it.source == "APKPure" && extractNumericVersion(it.versionName) == cleanVer }) {
-                            results.add(FlowRelease("v$cleanVer", "APKPure", href, null, isDirectDownload = false))
+                            results.add(
+                                FlowRelease(
+                                    versionName = "v$cleanVer",
+                                    releaseDate = dateLabel,
+                                    dateSortKey = dateKey,
+                                    source = "APKPure",
+                                    targetUrl = href,
+                                    isDirectDownload = false
+                                )
+                            )
                             apkPureCount++
                         }
-                        if (apkPureCount >= 4) break
+                        if (apkPureCount >= 6) break
                     }
                 }
             }
 
-            // 3. APKMirror (siempre se consulta para tener alternativa limpia)
+            // 3. APKMirror (hasta 6 versiones con fecha UTC exacta)
             txtStatus.text = "Consultando APKMirror..."
             val apkMirrorUrls = listOf(
                 "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv-android-tv/",
@@ -340,20 +432,36 @@ class MainActivity : AppCompatActivity() {
             )
             var apkMirrorCount = 0
             for (u in apkMirrorUrls) {
-                if (apkMirrorCount >= 4) break
+                if (apkMirrorCount >= 6) break
                 val html = loadHtmlViaWebView(u)
                 if (html.isNotEmpty()) {
                     val doc = Jsoup.parse(html, "https://www.apkmirror.com")
-                    val rows = doc.select("div.appRow a.fontBlack, h5.appRowTitle a")
-                    for (el in rows) {
-                        val title = el.text().trim()
+                    val rows = doc.select("div.appRow")
+                    for (row in rows) {
+                        val linkEl = row.selectFirst("a.fontBlack, h5.appRowTitle a") ?: continue
+                        val title = linkEl.text().trim()
                         val cleanVer = extractNumericVersion(title)
-                        val href = el.absUrl("href")
+                        val href = linkEl.absUrl("href")
+
+                        val dateEl = row.selectFirst("span.dateyear_utc")
+                        val rawDate = dateEl?.attr("data-utcdate")?.ifEmpty { dateEl.text() }
+                            ?: row.text()
+                        val (dateLabel, dateKey) = parseReleaseDate(rawDate)
+
                         if (cleanVer.isNotEmpty() && href.contains("flow") && results.none { it.source == "APKMirror" && extractNumericVersion(it.versionName) == cleanVer }) {
-                            results.add(FlowRelease("v$cleanVer", "APKMirror", href, null, isDirectDownload = false))
+                            results.add(
+                                FlowRelease(
+                                    versionName = "v$cleanVer",
+                                    releaseDate = dateLabel,
+                                    dateSortKey = dateKey,
+                                    source = "APKMirror",
+                                    targetUrl = href,
+                                    isDirectDownload = false
+                                )
+                            )
                             apkMirrorCount++
                         }
-                        if (apkMirrorCount >= 4) break
+                        if (apkMirrorCount >= 6) break
                     }
                 }
             }
@@ -363,19 +471,23 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
+            // Ordenar por fecha de liberación descendente (más actual primero) y desempatar por número de versión
             val sortedReleases = results
-                .sortedByDescending { versionSortKey(it.versionName) }
-                .take(8)
+                .sortedWith(
+                    compareByDescending<FlowRelease> { it.dateSortKey }
+                        .thenByDescending { versionSortKey(it.versionName) }
+                )
+                .take(10)
 
-            txtStatus.text = "Selecciona una versión para descargar e instalar:"
+            txtStatus.text = "Últimas ${sortedReleases.size} versiones (más reciente primero):"
             sortedReleases.forEachIndexed { index, release ->
                 val itemBtn = Button(this@MainActivity).apply {
-                    text = "${index + 1}. Flow Android TV ${release.versionName}  [${release.source}]"
+                    text = "${index + 1}. Flow Android TV ${release.versionName}  •  ${release.releaseDate}  [${release.source}]"
                     isFocusable = true
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { setMargins(0, 10, 0, 10) }
+                    ).apply { setMargins(0, 8, 0, 8) }
 
                     setOnClickListener { startUpdateFlow(release) }
                 }
@@ -385,7 +497,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchFromOpenCatalog(candidates: List<String>, debugNotes: MutableList<String>): List<FlowRelease> {
+        private fun fetchFromOpenCatalog(candidates: List<String>, debugNotes: MutableList<String>): List<FlowRelease> {
         val list = mutableListOf<FlowRelease>()
         for (pkg in candidates) {
             try {
@@ -401,33 +513,38 @@ class MainActivity : AppCompatActivity() {
                     if (latestFile != null) {
                         val verName = extractNumericVersion(latestFile.optString("vername"))
                         val apkPath = latestFile.optString("path")
+                        val rawDate = data.optString("updated").ifEmpty { data.optString("added") }
+                        val (dateLabel, dateKey) = parseReleaseDate(rawDate)
                         if (verName.isNotEmpty() && apkPath.isNotEmpty() && list.none { it.versionName == "v$verName" }) {
-                            list.add(FlowRelease("v$verName", "Catálogo TV", apkPath, null, isDirectDownload = true))
+                            list.add(FlowRelease("v$verName", dateLabel, dateKey, "Catálogo TV", apkPath, null, isDirectDownload = true))
                         }
                     }
 
-                    if (appId > 0 && list.size < 5) {
-                        val histUrl = "https://ws75.aptoide.com/api/7/app/getVersions?app_id=$appId&limit=6"
+                    if (appId > 0 && list.size < 10) {
+                        val histUrl = "https://ws75.aptoide.com/api/7/app/getVersions?app_id=$appId&limit=10"
                         val histReq = Request.Builder().url(histUrl).header("User-Agent", fireTvUserAgent).build()
                         client.newCall(histReq).execute().use { hResp ->
                             val hJson = JSONObject(hResp.body?.string() ?: return@use)
                             val nodes = hJson.optJSONObject("datalist")?.optJSONArray("list")
                             if (nodes != null) {
                                 for (i in 0 until nodes.length()) {
-                                    val f = nodes.getJSONObject(i).optJSONObject("file") ?: continue
+                                    val node = nodes.getJSONObject(i)
+                                    val f = node.optJSONObject("file") ?: continue
                                     val vName = extractNumericVersion(f.optString("vername"))
                                     val vPath = f.optString("path")
+                                    val rawDate = node.optString("updated").ifEmpty { node.optString("added") }
+                                    val (dateLabel, dateKey) = parseReleaseDate(rawDate)
                                     if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName == "v$vName" }) {
-                                        list.add(FlowRelease("v$vName", "Catálogo TV", vPath, null, isDirectDownload = true))
+                                        list.add(FlowRelease("v$vName", dateLabel, dateKey, "Catálogo TV", vPath, null, isDirectDownload = true))
                                     }
-                                    if (list.size >= 5) break
+                                    if (list.size >= 10) break
                                 }
                             }
                         }
                     }
                 }
             } catch (_: Exception) { }
-            if (list.size >= 5) return list
+            if (list.size >= 10) return list
         }
         return list
     }
@@ -452,16 +569,26 @@ class MainActivity : AppCompatActivity() {
                 txtStatus.text = "Descargando ${release.versionName}..."
                 downloadedFile = withContext(Dispatchers.IO) {
                     downloadDirectFile(release.targetUrl, "https://apkpure.com/", "")
-                        ?: release.fallbackUrl?.let { downloadDirectFile(it, "https://apkpure.com/", "") }
                 }
             } else {
-                txtStatus.text = "Resolviendo descarga de ${release.versionName} (${release.source})..."
-                downloadedFile = resolveAndDownloadFromPage(release.targetUrl)
+                txtStatus.text = "Navegando página oficial de descarga (${release.source})..."
+                val captured = withTimeoutOrNull(35_000L) {
+                    captureDownloadViaBrowser(release.targetUrl)
+                }
+                if (captured == null) {
+                    cleanTempUpdates()
+                    txtStatus.text = "No se pudo interceptar el enlace de descarga en ${release.source}. Temporales limpiados."
+                    return@launch
+                }
+                txtStatus.text = "Descargando binario desde ${release.source}..."
+                downloadedFile = withContext(Dispatchers.IO) {
+                    downloadDirectFile(captured.url, captured.referer, captured.cookies)
+                }
             }
 
             if (downloadedFile == null) {
                 cleanTempUpdates()
-                txtStatus.text = "El servidor (${release.source}) devolvió un archivo inválido/corrupto. Temporales limpiados."
+                txtStatus.text = "El servidor (${release.source}) bloqueó o corrompió la descarga. Temporales limpiados."
                 return@launch
             }
 
@@ -480,41 +607,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-        private suspend fun resolveAndDownloadFromPage(pageUrl: String): File? {
-        val html1 = loadHtmlViaWebView(pageUrl)
-        val cookies1 = CookieManager.getInstance().getCookie(pageUrl) ?: ""
-        val doc1 = Jsoup.parse(html1, pageUrl)
+    private suspend fun captureDownloadViaBrowser(startUrl: String): CapturedDownload? =
+        suspendCancellableCoroutine { cont ->
+            var lastPageUrl = startUrl
 
-        var nextUrl = doc1.select(
-            "a#download_link, a.download-start-btn, a.downloadButton, a[href*='d.apkpure.com/b/'], a[href*='download.php']"
-        ).firstOrNull()?.absUrl("href")
-
-        if (nextUrl.isNullOrEmpty() && pageUrl.contains("apkmirror.com")) {
-            val variantUrl = doc1.select("div.variants-table a.accent_color, a[href*='-android-apk-download/']").firstOrNull()?.absUrl("href")
-            if (!variantUrl.isNullOrEmpty()) {
-                val html2 = loadHtmlViaWebView(variantUrl)
-                val doc2 = Jsoup.parse(html2, variantUrl)
-                nextUrl = doc2.select("a.downloadButton, a[href*='download.php']").firstOrNull()?.absUrl("href")
-            }
-        }
-
-        if (!nextUrl.isNullOrEmpty() && nextUrl.contains("apkmirror.com") && nextUrl.contains("download")) {
-            val html3 = loadHtmlViaWebView(nextUrl)
-            val doc3 = Jsoup.parse(html3, nextUrl)
-            val finalMirrorUrl = doc3.select("a[href*='download.php?id='], a[data-google-vignette='false'][href*='download']").firstOrNull()?.absUrl("href")
-            if (!finalMirrorUrl.isNullOrEmpty()) {
-                val cookies3 = CookieManager.getInstance().getCookie(nextUrl) ?: cookies1
-                return withContext(Dispatchers.IO) {
-                    downloadDirectFile(finalMirrorUrl, nextUrl, cookies3)
+            activeWebView.setDownloadListener { downloadUrl, userAgent, _, _, _ ->
+                if (cont.isActive) {
+                    val cookies = CookieManager.getInstance().getCookie(downloadUrl)
+                        ?: CookieManager.getInstance().getCookie(lastPageUrl)
+                        ?: ""
+                    cont.resume(CapturedDownload(downloadUrl, userAgent, cookies, lastPageUrl))
                 }
             }
-        }
 
-        if (nextUrl.isNullOrEmpty()) return null
-        return withContext(Dispatchers.IO) {
-            downloadDirectFile(nextUrl, pageUrl, cookies1)
+            activeWebView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val u = request?.url?.toString() ?: return false
+                    if (u.startsWith("http://") || u.startsWith("https://")) {
+                        lastPageUrl = u
+                        return false
+                    }
+                    return true
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (url != null) lastPageUrl = url
+                    lifecycleScope.launch {
+                        delay(3500)
+                        if (!cont.isActive) return@launch
+                        val autoClickJs = """
+                            (function() {
+                                var variantLink = document.querySelector("div.variants-table a.accent_color, a[href*='-android-apk-download/']");
+                                if (variantLink && !document.querySelector("a.downloadButton")) {
+                                    variantLink.click();
+                                    return "clicked_variant";
+                                }
+                                var dlBtn = document.querySelector("a#download_link, a.download-start-btn, a.downloadButton, a[href*='download.php?id=']");
+                                if (dlBtn) {
+                                    dlBtn.click();
+                                    return "clicked_download";
+                                }
+                                var hereLink = document.querySelector("a[data-google-vignette='false'][href*='download'], p a[href*='download.php']");
+                                if (hereLink) {
+                                    hereLink.click();
+                                    return "clicked_here";
+                                }
+                                return "waiting";
+                            })();
+                        """.trimIndent()
+                        activeWebView.evaluateJavascript(autoClickJs, null)
+                    }
+                }
+            }
+
+            activeWebView.loadUrl(startUrl)
         }
-    }
 
     private fun downloadDirectFile(directUrl: String, referer: String, cookies: String): File? {
         cleanTempUpdates()
@@ -524,6 +671,7 @@ class MainActivity : AppCompatActivity() {
             val reqBuilder = Request.Builder()
                 .url(directUrl)
                 .header("User-Agent", fireTvUserAgent)
+                .header("Accept", "*/*")
             if (referer.isNotEmpty()) reqBuilder.header("Referer", referer)
             if (cookies.isNotEmpty()) reqBuilder.header("Cookie", cookies)
 
