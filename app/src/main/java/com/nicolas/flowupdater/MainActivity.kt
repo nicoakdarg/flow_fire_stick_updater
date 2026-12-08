@@ -130,16 +130,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isValidApkFile(file: File): Boolean {
-        if (!file.exists() || file.length() < 100_000L) return false
+        if (!file.exists() || file.length() < 1_000_000L) return false
         return try {
-            ZipInputStream(file.inputStream()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (entry.name == "AndroidManifest.xml") return true
-                    entry = zis.nextEntry
-                }
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageArchiveInfo(file.absolutePath, 0)
             }
-            false
+            info != null && info.packageName.contains("flow", ignoreCase = true)
         } catch (_: Exception) {
             false
         }
@@ -184,7 +183,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnRefresh = Button(this).apply {
-            text = "Buscar últimas 5 versiones"
+            text = "Buscar últimas versiones"
             isFocusable = true
             setOnClickListener { fetchLatestVersions() }
         }
@@ -288,9 +287,9 @@ class MainActivity : AppCompatActivity() {
             activeWebView.loadUrl(targetUrl)
         }
 
-            private fun fetchLatestVersions() {
+    private fun fetchLatestVersions() {
         lifecycleScope.launch {
-            txtStatus.text = "Buscando últimas 5 versiones..."
+            txtStatus.text = "Buscando últimas versiones en múltiples fuentes..."
             listContainer.removeAllViews()
             progressBar.progress = 0
 
@@ -304,98 +303,57 @@ class MainActivity : AppCompatActivity() {
             }
             results.addAll(repoReleases)
 
-            // 2. APKPure (priorizando descarga web autenticada con cookies sobre CDN sin sesión)
-            if (results.size < 5) {
-                txtStatus.text = "Consultando APKPure..."
-                val apkPureUrls = mutableListOf<Pair<String, String>>()
-                for (pkg in candidates.take(3)) {
-                    apkPureUrls.add(pkg to "https://apkpure.com/es/flow-android-tv/$pkg/versions")
-                    apkPureUrls.add(pkg to "https://apkpure.com/flow-android-tv/$pkg/versions")
-                }
-
-                for ((pkg, url) in apkPureUrls) {
-                    if (results.size >= 6) break
-                    val html = loadHtmlViaWebView(url)
-                    if (html.isNotEmpty()) {
-                        val doc = Jsoup.parse(html, "https://apkpure.com")
-                        val items = doc.select("a.ver_download_link, ul.ver-wrap li a, a[data-dt-version]")
-                        for (el in items) {
-                            val rawVer = el.attr("data-dt-version").ifEmpty {
-                                el.select(".ver-item-n").text().ifEmpty { el.text().trim() }
-                            }
-                            val cleanVer = extractNumericVersion(rawVer)
-                            if (cleanVer.isEmpty()) continue
-
-                            val verCode = el.attr("data-dt-versioncode")
-                            val href = el.absUrl("href")
-
-                            if (results.none { extractNumericVersion(it.versionName) == cleanVer }) {
-                                if (href.isNotEmpty()) {
-                                    results.add(FlowRelease("v$cleanVer", "APKPure", href, null, isDirectDownload = false))
-                                } else if (verCode.isNotEmpty()) {
-                                    val xapkCdn = "https://d.apkpure.com/b/XAPK/$pkg?versionCode=$verCode"
-                                    val apkCdn = "https://d.apkpure.com/b/APK/$pkg?versionCode=$verCode"
-                                    results.add(FlowRelease("v$cleanVer", "APKPure CDN", xapkCdn, apkCdn, isDirectDownload = true))
-                                }
-                            }
-                            if (results.size >= 6) break
+            // 2. APKPure (máximo 4 para dejar lugar a APKMirror)
+            txtStatus.text = "Consultando APKPure..."
+            val apkPureUrls = listOf(
+                "https://apkpure.com/es/flow-android-tv/ar.com.flow.androidtv/versions",
+                "https://apkpure.com/flow-android-tv/ar.com.flow.androidtv/versions"
+            )
+            var apkPureCount = 0
+            for (url in apkPureUrls) {
+                if (apkPureCount >= 4) break
+                val html = loadHtmlViaWebView(url)
+                if (html.isNotEmpty()) {
+                    val doc = Jsoup.parse(html, "https://apkpure.com")
+                    val items = doc.select("a.ver_download_link, ul.ver-wrap li a, a[data-dt-version]")
+                    for (el in items) {
+                        val rawVer = el.attr("data-dt-version").ifEmpty {
+                            el.select(".ver-item-n").text().ifEmpty { el.text().trim() }
                         }
+                        val cleanVer = extractNumericVersion(rawVer)
+                        val href = el.absUrl("href")
+                        if (cleanVer.isNotEmpty() && href.isNotEmpty() && results.none { it.source == "APKPure" && extractNumericVersion(it.versionName) == cleanVer }) {
+                            results.add(FlowRelease("v$cleanVer", "APKPure", href, null, isDirectDownload = false))
+                            apkPureCount++
+                        }
+                        if (apkPureCount >= 4) break
                     }
                 }
-                if (results.isEmpty()) debugNotes.add("APKPure sin nodos")
             }
 
-            // 3. APKMirror
-            if (results.size < 5) {
-                txtStatus.text = "Consultando APKMirror..."
-                val apkMirrorUrls = listOf(
-                    "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv-android-tv/",
-                    "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv/",
-                    "https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv/",
-                    "https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv-android-tv/"
-                )
-                for (u in apkMirrorUrls) {
-                    if (results.size >= 6) break
-                    val html = loadHtmlViaWebView(u)
-                    if (html.isNotEmpty()) {
-                        val doc = Jsoup.parse(html, "https://www.apkmirror.com")
-                        val rows = doc.select("div.appRow a.fontBlack, h5.appRowTitle a")
-                        for (el in rows) {
-                            val title = el.text().trim()
-                            val cleanVer = extractNumericVersion(title)
-                            val href = el.absUrl("href")
-                            if (cleanVer.isNotEmpty() && href.contains("flow") && results.none { extractNumericVersion(it.versionName) == cleanVer }) {
-                                results.add(FlowRelease("v$cleanVer", "APKMirror", href, null, isDirectDownload = false))
-                            }
-                            if (results.size >= 6) break
+            // 3. APKMirror (siempre se consulta para tener alternativa limpia)
+            txtStatus.text = "Consultando APKMirror..."
+            val apkMirrorUrls = listOf(
+                "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv-android-tv/",
+                "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv/",
+                "https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv/"
+            )
+            var apkMirrorCount = 0
+            for (u in apkMirrorUrls) {
+                if (apkMirrorCount >= 4) break
+                val html = loadHtmlViaWebView(u)
+                if (html.isNotEmpty()) {
+                    val doc = Jsoup.parse(html, "https://www.apkmirror.com")
+                    val rows = doc.select("div.appRow a.fontBlack, h5.appRowTitle a")
+                    for (el in rows) {
+                        val title = el.text().trim()
+                        val cleanVer = extractNumericVersion(title)
+                        val href = el.absUrl("href")
+                        if (cleanVer.isNotEmpty() && href.contains("flow") && results.none { it.source == "APKMirror" && extractNumericVersion(it.versionName) == cleanVer }) {
+                            results.add(FlowRelease("v$cleanVer", "APKMirror", href, null, isDirectDownload = false))
+                            apkMirrorCount++
                         }
-                    }
-                }
-                if (results.isEmpty()) debugNotes.add("APKMirror sin nodos")
-            }
-
-            // 4. Uptodown
-            if (results.size < 5) {
-                txtStatus.text = "Consultando Uptodown..."
-                val uptodownUrls = listOf(
-                    "https://flow-android-tv.ar.uptodown.com/android/versions",
-                    "https://flow-android-tv.en.uptodown.com/android/versions"
-                )
-                for (u in uptodownUrls) {
-                    if (results.size >= 6) break
-                    val html = loadHtmlViaWebView(u)
-                    if (html.isNotEmpty()) {
-                        val doc = Jsoup.parse(html, u)
-                        val rows = doc.select("div#versions-items-list div[data-url], div.version")
-                        for (el in rows) {
-                            val rawVer = el.select("span.version").text().ifEmpty { el.text().trim() }
-                            val cleanVer = extractNumericVersion(rawVer)
-                            val href = el.attr("data-url").ifEmpty { el.select("a").firstOrNull()?.absUrl("href") ?: "" }
-                            if (cleanVer.isNotEmpty() && href.isNotEmpty() && results.none { extractNumericVersion(it.versionName) == cleanVer }) {
-                                results.add(FlowRelease("v$cleanVer", "Uptodown", href, null, isDirectDownload = false))
-                            }
-                            if (results.size >= 6) break
-                        }
+                        if (apkMirrorCount >= 4) break
                     }
                 }
             }
@@ -407,7 +365,7 @@ class MainActivity : AppCompatActivity() {
 
             val sortedReleases = results
                 .sortedByDescending { versionSortKey(it.versionName) }
-                .take(5)
+                .take(8)
 
             txtStatus.text = "Selecciona una versión para descargar e instalar:"
             sortedReleases.forEachIndexed { index, release ->
@@ -417,7 +375,7 @@ class MainActivity : AppCompatActivity() {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { setMargins(0, 12, 0, 12) }
+                    ).apply { setMargins(0, 10, 0, 10) }
 
                     setOnClickListener { startUpdateFlow(release) }
                 }
@@ -497,17 +455,13 @@ class MainActivity : AppCompatActivity() {
                         ?: release.fallbackUrl?.let { downloadDirectFile(it, "https://apkpure.com/", "") }
                 }
             } else {
-                txtStatus.text = "Resolviendo descarga de ${release.versionName}..."
-                val detailHtml = loadHtmlViaWebView(release.targetUrl)
-                val cookies = CookieManager.getInstance().getCookie(release.targetUrl) ?: ""
-                downloadedFile = withContext(Dispatchers.IO) {
-                    downloadBinaryFromHtml(detailHtml, release.targetUrl, cookies)
-                }
+                txtStatus.text = "Resolviendo descarga de ${release.versionName} (${release.source})..."
+                downloadedFile = resolveAndDownloadFromPage(release.targetUrl)
             }
 
             if (downloadedFile == null) {
                 cleanTempUpdates()
-                txtStatus.text = "Falló la descarga desde ${release.source}. Temporales limpiados."
+                txtStatus.text = "El servidor (${release.source}) devolvió un archivo inválido/corrupto. Temporales limpiados."
                 return@launch
             }
 
@@ -526,12 +480,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadBinaryFromHtml(html: String, baseUrl: String, cookies: String): File? {
-        val doc = Jsoup.parse(html, baseUrl)
-        val directUrl = doc.select(
-            "a#download_link, a.downloadButton, button#detail-download-button, a[href*='d.apkpure.com'], a[href*='download.php'], a[href*='dw.uptodown.com']"
-        ).firstOrNull()?.absUrl("href") ?: return null
-        return downloadDirectFile(directUrl, baseUrl, cookies)
+        private suspend fun resolveAndDownloadFromPage(pageUrl: String): File? {
+        val html1 = loadHtmlViaWebView(pageUrl)
+        val cookies1 = CookieManager.getInstance().getCookie(pageUrl) ?: ""
+        val doc1 = Jsoup.parse(html1, pageUrl)
+
+        var nextUrl = doc1.select(
+            "a#download_link, a.download-start-btn, a.downloadButton, a[href*='d.apkpure.com/b/'], a[href*='download.php']"
+        ).firstOrNull()?.absUrl("href")
+
+        if (nextUrl.isNullOrEmpty() && pageUrl.contains("apkmirror.com")) {
+            val variantUrl = doc1.select("div.variants-table a.accent_color, a[href*='-android-apk-download/']").firstOrNull()?.absUrl("href")
+            if (!variantUrl.isNullOrEmpty()) {
+                val html2 = loadHtmlViaWebView(variantUrl)
+                val doc2 = Jsoup.parse(html2, variantUrl)
+                nextUrl = doc2.select("a.downloadButton, a[href*='download.php']").firstOrNull()?.absUrl("href")
+            }
+        }
+
+        if (!nextUrl.isNullOrEmpty() && nextUrl.contains("apkmirror.com") && nextUrl.contains("download")) {
+            val html3 = loadHtmlViaWebView(nextUrl)
+            val doc3 = Jsoup.parse(html3, nextUrl)
+            val finalMirrorUrl = doc3.select("a[href*='download.php?id='], a[data-google-vignette='false'][href*='download']").firstOrNull()?.absUrl("href")
+            if (!finalMirrorUrl.isNullOrEmpty()) {
+                val cookies3 = CookieManager.getInstance().getCookie(nextUrl) ?: cookies1
+                return withContext(Dispatchers.IO) {
+                    downloadDirectFile(finalMirrorUrl, nextUrl, cookies3)
+                }
+            }
+        }
+
+        if (nextUrl.isNullOrEmpty()) return null
+        return withContext(Dispatchers.IO) {
+            downloadDirectFile(nextUrl, pageUrl, cookies1)
+        }
     }
 
     private fun downloadDirectFile(directUrl: String, referer: String, cookies: String): File? {
@@ -701,4 +683,3 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
-
