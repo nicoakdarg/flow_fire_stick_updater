@@ -129,6 +129,22 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) { }
     }
 
+    private fun isValidApkFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 100_000L) return false
+        return try {
+            ZipInputStream(file.inputStream()).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (entry.name == "AndroidManifest.xml") return true
+                    entry = zis.nextEntry
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupUi() {
         val root = LinearLayout(this).apply {
@@ -271,6 +287,7 @@ class MainActivity : AppCompatActivity() {
             }
             activeWebView.loadUrl(targetUrl)
         }
+
             private fun fetchLatestVersions() {
         lifecycleScope.launch {
             txtStatus.text = "Buscando últimas 5 versiones..."
@@ -287,7 +304,7 @@ class MainActivity : AppCompatActivity() {
             }
             results.addAll(repoReleases)
 
-            // 2. APKPure (rutas múltiples + CDN directo)
+            // 2. APKPure (priorizando descarga web autenticada con cookies sobre CDN sin sesión)
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKPure..."
                 val apkPureUrls = mutableListOf<Pair<String, String>>()
@@ -313,12 +330,12 @@ class MainActivity : AppCompatActivity() {
                             val href = el.absUrl("href")
 
                             if (results.none { extractNumericVersion(it.versionName) == cleanVer }) {
-                                if (verCode.isNotEmpty()) {
+                                if (href.isNotEmpty()) {
+                                    results.add(FlowRelease("v$cleanVer", "APKPure", href, null, isDirectDownload = false))
+                                } else if (verCode.isNotEmpty()) {
                                     val xapkCdn = "https://d.apkpure.com/b/XAPK/$pkg?versionCode=$verCode"
                                     val apkCdn = "https://d.apkpure.com/b/APK/$pkg?versionCode=$verCode"
-                                    results.add(FlowRelease("v$cleanVer", "APKPure", xapkCdn, apkCdn, isDirectDownload = true))
-                                } else if (href.isNotEmpty()) {
-                                    results.add(FlowRelease("v$cleanVer", "APKPure", href, null, isDirectDownload = false))
+                                    results.add(FlowRelease("v$cleanVer", "APKPure CDN", xapkCdn, apkCdn, isDirectDownload = true))
                                 }
                             }
                             if (results.size >= 6) break
@@ -388,7 +405,6 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            // Ordenar de la versión más nueva a la más vieja
             val sortedReleases = results
                 .sortedByDescending { versionSortKey(it.versionName) }
                 .take(5)
@@ -561,18 +577,21 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            if (tempFile.length() < 500_000L) {
-                cleanTempUpdates()
-                return null
+
+            if (isValidApkFile(tempFile)) {
+                val apkFile = File(dir, "flow_update.apk")
+                if (apkFile.exists()) apkFile.delete()
+                tempFile.renameTo(apkFile)
+                return apkFile
             }
 
-            var containsInnerApks = false
+            var hasInnerApks = false
             try {
                 ZipInputStream(tempFile.inputStream()).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
                         if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                            containsInnerApks = true
+                            hasInnerApks = true
                             break
                         }
                         entry = zis.nextEntry
@@ -580,10 +599,15 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) { }
 
-            val finalFile = File(dir, if (containsInnerApks) "flow_update.xapk" else "flow_update.apk")
-            if (finalFile.exists()) finalFile.delete()
-            tempFile.renameTo(finalFile)
-            return finalFile
+            if (hasInnerApks) {
+                val xapkFile = File(dir, "flow_update.xapk")
+                if (xapkFile.exists()) xapkFile.delete()
+                tempFile.renameTo(xapkFile)
+                return xapkFile
+            }
+
+            cleanTempUpdates()
+            return null
         } catch (e: Exception) {
             e.printStackTrace()
             cleanTempUpdates()
@@ -609,7 +633,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 withContext(Dispatchers.Main) {
-                    txtStatus.text = "Extrayendo paquetes del bundle XAPK..."
+                    txtStatus.text = "Extrayendo y verificando paquetes del bundle..."
                 }
                 val extractDir = File(cacheDir, "updates/extracted").apply {
                     deleteRecursively()
@@ -623,7 +647,11 @@ class MainActivity : AppCompatActivity() {
                         if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
                             val outApk = File(extractDir, File(entry.name).name)
                             FileOutputStream(outApk).use { zis.copyTo(it) }
-                            apkFiles.add(outApk)
+                            if (isValidApkFile(outApk)) {
+                                apkFiles.add(outApk)
+                            } else {
+                                outApk.delete()
+                            }
                         }
                         entry = zis.nextEntry
                     }
@@ -632,7 +660,7 @@ class MainActivity : AppCompatActivity() {
                 if (apkFiles.isEmpty()) {
                     cleanTempUpdates()
                     withContext(Dispatchers.Main) {
-                        txtStatus.text = "El paquete XAPK no contiene APKs válidos. Temporales limpiados."
+                        txtStatus.text = "El servidor devolvió un archivo falso/corrupto (sin APK válido). Temporales limpiados."
                     }
                     return@launch
                 }
@@ -673,3 +701,4 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
+
