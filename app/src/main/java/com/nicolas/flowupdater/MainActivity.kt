@@ -37,14 +37,20 @@ data class FlowRelease(
     val versionName: String,
     val source: String,
     val targetUrl: String,
-    val isDirectApk: Boolean = false
+    val fallbackUrl: String? = null,
+    val isDirectDownload: Boolean = false
 )
 
 class MainActivity : AppCompatActivity() {
 
-    private val flowPackages = listOf(
+    // Lista amplia de posibles package names históricos, actuales y futuros
+    private val knownFlowPackages = listOf(
+        "ar.com.flow.androidtv",
         "ar.com.personal.flow.tv",
-        "com.cablevision.flow.androidtv"
+        "com.cablevision.flow.androidtv",
+        "ar.com.cablevision.flow",
+        "com.flow.tv",
+        "ar.com.flow.tv"
     )
 
     private lateinit var txtStatus: TextView
@@ -59,7 +65,7 @@ class MainActivity : AppCompatActivity() {
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -146,8 +152,24 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    // Combina paquetes conocidos + cualquier paquete instalado en el Fire TV que contenga "flow"
+    private fun getCandidatePackages(): List<String> {
+        val candidates = linkedSetOf<String>()
+        candidates.addAll(knownFlowPackages)
+        try {
+            val installedApps = packageManager.getInstalledApplications(0)
+            for (app in installedApps) {
+                val pkg = app.packageName.lowercase()
+                if (pkg.contains("flow") && (pkg.contains("tv") || pkg.contains("cablevision") || pkg.contains("personal") || pkg.startsWith("ar.com.flow"))) {
+                    candidates.add(app.packageName)
+                }
+            }
+        } catch (_: Exception) { }
+        return candidates.toList()
+    }
+
     private fun getInstalledFlowPackage(): Pair<String, String>? {
-        for (pkg in flowPackages) {
+        for (pkg in getCandidatePackages()) {
             try {
                 val info = packageManager.getPackageInfo(pkg, 0)
                 return Pair(pkg, info.versionName ?: "Desconocida")
@@ -170,7 +192,7 @@ class MainActivity : AppCompatActivity() {
             activeWebView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     lifecycleScope.launch {
-                        delay(4000)
+                        delay(4500)
                         activeWebView.evaluateJavascript("document.documentElement.outerHTML") { rawHtml ->
                             if (cont.isActive) {
                                 val unescaped = try {
@@ -189,65 +211,113 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetchLatestVersions() {
         lifecycleScope.launch {
-            txtStatus.text = "Buscando últimas versiones de Flow Android TV..."
+            txtStatus.text = "Buscando en múltiples fuentes (Best-Effort)..."
             listContainer.removeAllViews()
             progressBar.progress = 0
 
             val results = mutableListOf<FlowRelease>()
             val debugNotes = mutableListOf<String>()
+            val candidates = getCandidatePackages()
 
+            // 1. Catálogo abierto (por package name exacto + búsqueda abierta por nombre)
             val repoReleases = withContext(Dispatchers.IO) {
-                fetchFromOpenCatalog(debugNotes)
+                fetchFromOpenCatalog(candidates, debugNotes)
             }
             results.addAll(repoReleases)
 
+            // 2. APKPure (múltiples rutas e idiomas para cada package candidato)
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKPure..."
-                val urls = listOf(
-                    "https://apkpure.com/ar/flow-android-tv/ar.com.personal.flow.tv/versions",
-                    "https://apkpure.com/ar/flow-android-tv/com.cablevision.flow.androidtv/versions"
-                )
-                for (u in urls) {
+                val apkPureUrls = mutableListOf<Pair<String, String>>()
+                for (pkg in candidates.take(3)) {
+                    apkPureUrls.add(pkg to "https://apkpure.com/es/flow-android-tv/$pkg/versions")
+                    apkPureUrls.add(pkg to "https://apkpure.com/flow-android-tv/$pkg/versions")
+                }
+
+                for ((pkg, url) in apkPureUrls) {
                     if (results.size >= 5) break
-                    val html = loadHtmlViaWebView(u)
+                    val html = loadHtmlViaWebView(url)
                     if (html.isNotEmpty()) {
                         val doc = Jsoup.parse(html, "https://apkpure.com")
-                        val items = doc.select("a.ver_download_link, ul.ver-wrap li a, a[href*='/download/']")
+                        val items = doc.select("a.ver_download_link, ul.ver-wrap li a, a[data-dt-version]")
                         for (el in items) {
                             val ver = el.attr("data-dt-version").ifEmpty {
                                 el.select(".ver-item-n").text().ifEmpty { el.text().trim() }
                             }
+                            val verCode = el.attr("data-dt-versioncode")
                             val href = el.absUrl("href")
-                            if (href.contains("/download") && ver.isNotEmpty() && results.none { it.versionName == ver }) {
-                                results.add(FlowRelease(ver, "APKPure", href, isDirectApk = false))
+
+                            if (ver.isNotEmpty() && results.none { it.versionName.contains(ver) }) {
+                                if (verCode.isNotEmpty()) {
+                                    val apkCdn = "https://d.apkpure.com/b/APK/$pkg?versionCode=$verCode"
+                                    val xapkCdn = "https://d.apkpure.com/b/XAPK/$pkg?versionCode=$verCode"
+                                    results.add(FlowRelease("v$ver", "APKPure CDN", apkCdn, xapkCdn, isDirectDownload = true))
+                                } else if (href.isNotEmpty()) {
+                                    results.add(FlowRelease("v$ver", "APKPure", href, null, isDirectDownload = false))
+                                }
                             }
                             if (results.size >= 5) break
                         }
                     }
                 }
-                if (results.isEmpty()) debugNotes.add("APKPure sin coincidencias")
+                if (results.isEmpty()) debugNotes.add("APKPure sin nodos")
             }
 
+            // 3. APKMirror (múltiples desarrolladores y slugs)
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKMirror..."
-                val html = loadHtmlViaWebView("https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv/")
-                if (html.isNotEmpty()) {
-                    val doc = Jsoup.parse(html, "https://www.apkmirror.com")
-                    val rows = doc.select("div.appRow a.fontBlack, h5.appRowTitle a")
-                    for (el in rows) {
-                        val title = el.text().trim()
-                        val href = el.absUrl("href")
-                        if (href.contains("flow-android-tv") && results.none { it.targetUrl == href }) {
-                            results.add(FlowRelease(title, "APKMirror", href, isDirectApk = false))
+                val apkMirrorUrls = listOf(
+                    "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv-android-tv/",
+                    "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv/",
+                    "https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv/",
+                    "https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv-android-tv/"
+                )
+                for (u in apkMirrorUrls) {
+                    if (results.size >= 5) break
+                    val html = loadHtmlViaWebView(u)
+                    if (html.isNotEmpty()) {
+                        val doc = Jsoup.parse(html, "https://www.apkmirror.com")
+                        val rows = doc.select("div.appRow a.fontBlack, h5.appRowTitle a")
+                        for (el in rows) {
+                            val title = el.text().trim()
+                            val href = el.absUrl("href")
+                            if (href.contains("flow") && results.none { it.targetUrl == href || it.versionName == title }) {
+                                results.add(FlowRelease(title, "APKMirror", href, null, isDirectDownload = false))
+                            }
+                            if (results.size >= 5) break
                         }
-                        if (results.size >= 5) break
                     }
                 }
-                if (results.isEmpty()) debugNotes.add("APKMirror sin coincidencias")
+                if (results.isEmpty()) debugNotes.add("APKMirror sin nodos")
+            }
+
+            // 4. Uptodown (respaldo adicional)
+            if (results.size < 5) {
+                txtStatus.text = "Consultando Uptodown..."
+                val uptodownUrls = listOf(
+                    "https://flow-android-tv.ar.uptodown.com/android/versions",
+                    "https://flow-android-tv.en.uptodown.com/android/versions"
+                )
+                for (u in uptodownUrls) {
+                    if (results.size >= 5) break
+                    val html = loadHtmlViaWebView(u)
+                    if (html.isNotEmpty()) {
+                        val doc = Jsoup.parse(html, u)
+                        val rows = doc.select("div#versions-items-list div[data-url], div.version")
+                        for (el in rows) {
+                            val ver = el.select("span.version").text().ifEmpty { el.text().trim() }
+                            val href = el.attr("data-url").ifEmpty { el.select("a").firstOrNull()?.absUrl("href") ?: "" }
+                            if (ver.isNotEmpty() && href.isNotEmpty() && results.none { it.versionName.contains(ver) }) {
+                                results.add(FlowRelease("v$ver", "Uptodown", href, null, isDirectDownload = false))
+                            }
+                            if (results.size >= 5) break
+                        }
+                    }
+                }
             }
 
             if (results.isEmpty()) {
-                txtStatus.text = "Sin resultados (${debugNotes.joinToString(" | ")}). Revisa Wi-Fi."
+                txtStatus.text = "Sin resultados (${debugNotes.joinToString(" | ")})."
                 return@launch
             }
 
@@ -269,23 +339,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchFromOpenCatalog(debugNotes: MutableList<String>): List<FlowRelease> {
+    private fun fetchFromOpenCatalog(candidates: List<String>, debugNotes: MutableList<String>): List<FlowRelease> {
         val list = mutableListOf<FlowRelease>()
-        for (pkg in flowPackages) {
+
+        // Paso A: Probar package names directos
+        for (pkg in candidates) {
             try {
                 val apiUrl = "https://ws75.aptoide.com/api/7/app/getMeta?package_name=$pkg"
-                val req = Request.Builder()
-                    .url(apiUrl)
-                    .header("User-Agent", fireTvUserAgent)
-                    .build()
-
+                val req = Request.Builder().url(apiUrl).header("User-Agent", fireTvUserAgent).build()
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        debugNotes.add("$pkg HTTP ${resp.code}")
-                        return@use
-                    }
-                    val bodyStr = resp.body?.string() ?: return@use
-                    val json = JSONObject(bodyStr)
+                    if (!resp.isSuccessful) return@use
+                    val json = JSONObject(resp.body?.string() ?: return@use)
                     val data = json.optJSONObject("data") ?: return@use
                     val appId = data.optLong("id", -1L)
 
@@ -293,29 +357,24 @@ class MainActivity : AppCompatActivity() {
                     if (latestFile != null) {
                         val verName = latestFile.optString("vername")
                         val apkPath = latestFile.optString("path")
-                        if (verName.isNotEmpty() && apkPath.isNotEmpty() && list.none { it.versionName == verName }) {
-                            list.add(FlowRelease("v$verName ($pkg)", "Catálogo TV", apkPath, isDirectApk = true))
+                        if (verName.isNotEmpty() && apkPath.isNotEmpty() && list.none { it.versionName == "v$verName" }) {
+                            list.add(FlowRelease("v$verName", "Catálogo TV", apkPath, null, isDirectDownload = true))
                         }
                     }
 
-                    if (appId > 0) {
+                    if (appId > 0 && list.size < 5) {
                         val histUrl = "https://ws75.aptoide.com/api/7/app/getVersions?app_id=$appId&limit=6"
-                        val histReq = Request.Builder()
-                            .url(histUrl)
-                            .header("User-Agent", fireTvUserAgent)
-                            .build()
+                        val histReq = Request.Builder().url(histUrl).header("User-Agent", fireTvUserAgent).build()
                         client.newCall(histReq).execute().use { hResp ->
-                            val hBody = hResp.body?.string() ?: return@use
-                            val hJson = JSONObject(hBody)
+                            val hJson = JSONObject(hResp.body?.string() ?: return@use)
                             val nodes = hJson.optJSONObject("datalist")?.optJSONArray("list")
                             if (nodes != null) {
                                 for (i in 0 until nodes.length()) {
-                                    val item = nodes.getJSONObject(i)
-                                    val f = item.optJSONObject("file") ?: continue
+                                    val f = nodes.getJSONObject(i).optJSONObject("file") ?: continue
                                     val vName = f.optString("vername")
                                     val vPath = f.optString("path")
-                                    if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName.startsWith("v$vName") }) {
-                                        list.add(FlowRelease("v$vName ($pkg)", "Catálogo TV", vPath, isDirectApk = true))
+                                    if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName == "v$vName" }) {
+                                        list.add(FlowRelease("v$vName", "Catálogo TV", vPath, null, isDirectDownload = true))
                                     }
                                     if (list.size >= 5) break
                                 }
@@ -323,10 +382,39 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+            } catch (_: Exception) { }
+            if (list.size >= 5) return list
+        }
+
+        // Paso B: Si sigue vacío, búsqueda dinámica por nombre ("Flow Android TV")
+        if (list.isEmpty()) {
+            try {
+                val searchUrl = "https://ws75.aptoide.com/api/7/apps/search?query=Flow+Android+TV&limit=10"
+                val req = Request.Builder().url(searchUrl).header("User-Agent", fireTvUserAgent).build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val sJson = JSONObject(resp.body?.string() ?: return@use)
+                        val items = sJson.optJSONObject("datalist")?.optJSONArray("list")
+                        if (items != null) {
+                            for (i in 0 until items.length()) {
+                                val app = items.getJSONObject(i)
+                                val pkg = app.optString("package").lowercase()
+                                if (pkg.contains("flow") && (pkg.contains("tv") || pkg.contains("cablevision") || pkg.contains("personal"))) {
+                                    val f = app.optJSONObject("file") ?: continue
+                                    val vName = f.optString("vername")
+                                    val vPath = f.optString("path")
+                                    if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName == "v$vName" }) {
+                                        list.add(FlowRelease("v$vName ($pkg)", "Catálogo Search", vPath, null, isDirectDownload = true))
+                                    }
+                                }
+                                if (list.size >= 5) break
+                            }
+                        }
+                    }
+                }
             } catch (e: Exception) {
-                debugNotes.add("$pkg err: ${e.javaClass.simpleName}")
+                debugNotes.add("Catálogo err: ${e.javaClass.simpleName}")
             }
-            if (list.size >= 5) break
         }
         return list
     }
@@ -344,24 +432,25 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             progressBar.progress = 0
-            val downloadedFile: File?
+            var downloadedFile: File?
 
-            if (release.isDirectApk) {
+            if (release.isDirectDownload) {
                 txtStatus.text = "Descargando ${release.versionName}..."
                 downloadedFile = withContext(Dispatchers.IO) {
-                    downloadDirectFile(release.targetUrl, release.targetUrl, "")
+                    downloadDirectFile(release.targetUrl, "https://apkpure.com/", "")
+                        ?: release.fallbackUrl?.let { downloadDirectFile(it, "https://apkpure.com/", "") }
                 }
             } else {
-                txtStatus.text = "Resolviendo enlace de descarga para ${release.versionName}..."
+                txtStatus.text = "Resolviendo descarga de ${release.versionName}..."
                 val detailHtml = loadHtmlViaWebView(release.targetUrl)
                 val cookies = CookieManager.getInstance().getCookie(release.targetUrl) ?: ""
-                downloadedFile = withContext(Dispatchers.IO) {
+                                downloadedFile = withContext(Dispatchers.IO) {
                     downloadBinaryFromHtml(detailHtml, release.targetUrl, cookies)
                 }
             }
 
             if (downloadedFile == null) {
-                txtStatus.text = "Falló la descarga desde ${release.source}. Selecciona otra versión."
+                txtStatus.text = "Falló la descarga desde ${release.source}. Prueba otra versión."
                 return@launch
             }
 
@@ -383,7 +472,7 @@ class MainActivity : AppCompatActivity() {
     private fun downloadBinaryFromHtml(html: String, baseUrl: String, cookies: String): File? {
         val doc = Jsoup.parse(html, baseUrl)
         val directUrl = doc.select(
-            "a#download_link, a.downloadButton, a[href*='d.apkpure.com'], a[href*='download.php']"
+            "a#download_link, a.downloadButton, button#detail-download-button, a[href*='d.apkpure.com'], a[href*='download.php'], a[href*='dw.uptodown.com']"
         ).firstOrNull()?.absUrl("href") ?: return null
         return downloadDirectFile(directUrl, baseUrl, cookies)
     }
@@ -400,6 +489,9 @@ class MainActivity : AppCompatActivity() {
             if (!response.isSuccessful) return null
 
             val body = response.body ?: return null
+            val contentType = response.header("Content-Type") ?: ""
+            if (contentType.contains("text/html", ignoreCase = true)) return null
+
             val contentLength = body.contentLength()
             val dir = File(cacheDir, "updates").apply { mkdirs() }
             val contentDisp = response.header("Content-Disposition") ?: ""
@@ -425,6 +517,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            if (outFile.length() < 500_000L) return null
             return outFile
         } catch (e: Exception) {
             e.printStackTrace()
