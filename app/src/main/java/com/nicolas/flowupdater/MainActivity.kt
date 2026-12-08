@@ -1,13 +1,16 @@
 package com.nicolas.flowupdater
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -30,6 +33,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.Jsoup
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -42,7 +46,6 @@ data class FlowRelease(
     val dateSortKey: Long,
     val source: String,
     val targetUrl: String,
-    val fallbackUrl: String? = null,
     val isDirectDownload: Boolean = false
 )
 
@@ -52,6 +55,8 @@ data class CapturedDownload(
     val cookies: String,
     val referer: String
 )
+
+enum class PackageKind { INVALID, SINGLE_APK, SPLIT_BUNDLE }
 
 class MainActivity : AppCompatActivity() {
 
@@ -76,8 +81,8 @@ class MainActivity : AppCompatActivity() {
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,13 +126,13 @@ class MainActivity : AppCompatActivity() {
             }
             PackageInstaller.STATUS_SUCCESS -> {
                 cleanTempUpdates()
-                txtStatus.text = "¡Flow Android TV instalado y archivos temporales eliminados!"
+                txtStatus.text = "¡Flow Android TV instalado correctamente y temporales eliminados!"
                 checkInstalledFlow()
             }
             else -> {
                 cleanTempUpdates()
-                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Cancelado/Error ($status)"
-                txtStatus.text = "Instalación no completada ($msg). Temporales limpiados."
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Código $status"
+                txtStatus.text = "Instalación cancelada o rechazada ($msg). Temporales limpiados."
             }
         }
         return true
@@ -135,25 +140,51 @@ class MainActivity : AppCompatActivity() {
 
     private fun cleanTempUpdates() {
         try {
-            val updatesDir = File(cacheDir, "updates")
-            if (updatesDir.exists()) {
-                updatesDir.deleteRecursively()
+            File(cacheDir, "updates").deleteRecursively()
+            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.listFiles()?.forEach {
+                if (it.name.startsWith("flow_dm_")) it.delete()
             }
         } catch (_: Exception) { }
     }
 
-    private fun isValidApkFile(file: File): Boolean {
-        if (!file.exists() || file.length() < 1_000_000L) return false
+    private fun hasZipMagicBytes(file: File): Boolean {
+        if (!file.exists() || file.length() < 4) return false
         return try {
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.PackageInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(4)
+                fis.read(header) == 4 &&
+                    header[0] == 0x50.toByte() &&
+                    header[1] == 0x4B.toByte() &&
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
             }
-            info != null && info.packageName.contains("flow", ignoreCase = true)
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun inspectPackageArchive(file: File): PackageKind {
+        if (!hasZipMagicBytes(file) || file.length() < 50_000L) return PackageKind.INVALID
+        var hasManifest = false
+        var innerApkCount = 0
+        return try {
+            ZipInputStream(file.inputStream()).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        if (entry.name == "AndroidManifest.xml") hasManifest = true
+                        if (entry.name.endsWith(".apk", ignoreCase = true)) innerApkCount++
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+            when {
+                innerApkCount > 0 -> PackageKind.SPLIT_BUNDLE
+                hasManifest -> PackageKind.SINGLE_APK
+                else -> PackageKind.INVALID
+            }
+        } catch (_: Exception) {
+            PackageKind.INVALID
         }
     }
 
@@ -234,8 +265,7 @@ class MainActivity : AppCompatActivity() {
         val candidates = linkedSetOf<String>()
         candidates.addAll(knownFlowPackages)
         try {
-            val installedApps = packageManager.getInstalledApplications(0)
-            for (app in installedApps) {
+            for (app in packageManager.getInstalledApplications(0)) {
                 val pkg = app.packageName.lowercase()
                 if (pkg.contains("flow") && (pkg.contains("tv") || pkg.contains("cablevision") || pkg.contains("personal") || pkg.startsWith("ar.com.flow"))) {
                     candidates.add(app.packageName)
@@ -264,17 +294,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractNumericVersion(text: String): String {
-        val match = Regex("""\d+(?:\.\d+)+""").find(text)
-        return match?.value ?: ""
-    }
+    private fun extractNumericVersion(text: String): String =
+        Regex("""\d+(?:\.\d+)+""").find(text)?.value ?: ""
 
     private fun versionSortKey(versionStr: String): Long {
         val parts = extractNumericVersion(versionStr).split(".").mapNotNull { it.toLongOrNull() }
         var score = 0L
         for (i in 0 until 4) {
-            val part = parts.getOrElse(i) { 0L }
-            score = score * 10000L + part
+            score = score * 10000L + parts.getOrElse(i) { 0L }
         }
         return score
     }
@@ -283,13 +310,11 @@ class MainActivity : AppCompatActivity() {
         val clean = rawDate.trim()
         if (clean.isEmpty()) return Pair("Fecha s/d", 0L)
 
-        // 1. Formato ISO: YYYY-MM-DD (ej. 2026-11-28 o 2026-11-28T14:30:00Z)
         Regex("""(\d{4})-(\d{1,2})-(\d{1,2})""").find(clean)?.let { m ->
             val y = m.groupValues[1].toLong()
             val mo = m.groupValues[2].toLong()
             val d = m.groupValues[3].toLong()
-            val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
-            return Pair(label, y * 10000L + mo * 100L + d)
+            return Pair(String.format(Locale.US, "%04d-%02d-%02d", y, mo, d), y * 10000L + mo * 100L + d)
         }
 
         val monthMap = mapOf(
@@ -307,35 +332,29 @@ class MainActivity : AppCompatActivity() {
             "dec" to 12L, "dic" to 12L, "december" to 12L, "diciembre" to 12L
         )
 
-        // 2. Formato texto inglés/español: "Nov 28, 2026" o "November 28, 2026"
         Regex("""([A-Za-zñÑ]{3,10})\.?\s+(\d{1,2}),?\s+(\d{4})""").find(clean)?.let { m ->
             val mo = monthMap[m.groupValues[1].lowercase(Locale.US)]
             val d = m.groupValues[2].toLongOrNull()
             val y = m.groupValues[3].toLongOrNull()
             if (mo != null && d != null && y != null) {
-                val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
-                return Pair(label, y * 10000L + mo * 100L + d)
+                return Pair(String.format(Locale.US, "%04d-%02d-%02d", y, mo, d), y * 10000L + mo * 100L + d)
             }
         }
 
-        // 3. Formato "28 nov 2026" o "28 de nov de 2026"
         Regex("""(\d{1,2})\s+(?:de\s+)?([A-Za-zñÑ]{3,10})\.?\s+(?:de\s+)?(\d{4})""").find(clean)?.let { m ->
             val d = m.groupValues[1].toLongOrNull()
             val mo = monthMap[m.groupValues[2].lowercase(Locale.US)]
             val y = m.groupValues[3].toLongOrNull()
             if (mo != null && d != null && y != null) {
-                val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
-                return Pair(label, y * 10000L + mo * 100L + d)
+                return Pair(String.format(Locale.US, "%04d-%02d-%02d", y, mo, d), y * 10000L + mo * 100L + d)
             }
         }
 
-        // 4. Formato numérico DD/MM/YYYY
         Regex("""(\d{1,2})/(\d{1,2})/(\d{4})""").find(clean)?.let { m ->
             val d = m.groupValues[1].toLong()
             val mo = m.groupValues[2].toLong()
             val y = m.groupValues[3].toLong()
-            val label = String.format(Locale.US, "%04d-%02d-%02d", y, mo, d)
-            return Pair(label, y * 10000L + mo * 100L + d)
+            return Pair(String.format(Locale.US, "%04d-%02d-%02d", y, mo, d), y * 10000L + mo * 100L + d)
         }
 
         return Pair("Fecha s/d", 0L)
@@ -371,16 +390,10 @@ class MainActivity : AppCompatActivity() {
             progressBar.progress = 0
 
             val results = mutableListOf<FlowRelease>()
-            val debugNotes = mutableListOf<String>()
             val candidates = getCandidatePackages()
 
-            // 1. Catálogo abierto
-            val repoReleases = withContext(Dispatchers.IO) {
-                fetchFromOpenCatalog(candidates, debugNotes)
-            }
-            results.addAll(repoReleases)
+            results.addAll(withContext(Dispatchers.IO) { fetchFromOpenCatalog(candidates) })
 
-            // 2. APKPure (hasta 6 versiones para nutrir el Top 10)
             txtStatus.text = "Consultando APKPure..."
             val apkPureUrls = listOf(
                 "https://apkpure.com/es/flow-android-tv/ar.com.flow.androidtv/versions",
@@ -400,22 +413,11 @@ class MainActivity : AppCompatActivity() {
                         }
                         val cleanVer = extractNumericVersion(rawVer)
                         val href = linkEl.absUrl("href")
-
-                        val rawDate = el.select(".ver-item-t, .update-on, span.date").text()
-                            .ifEmpty { el.text() }
+                        val rawDate = el.select(".ver-item-t, .update-on, span.date").text().ifEmpty { el.text() }
                         val (dateLabel, dateKey) = parseReleaseDate(rawDate)
 
                         if (cleanVer.isNotEmpty() && href.isNotEmpty() && results.none { it.source == "APKPure" && extractNumericVersion(it.versionName) == cleanVer }) {
-                            results.add(
-                                FlowRelease(
-                                    versionName = "v$cleanVer",
-                                    releaseDate = dateLabel,
-                                    dateSortKey = dateKey,
-                                    source = "APKPure",
-                                    targetUrl = href,
-                                    isDirectDownload = false
-                                )
-                            )
+                            results.add(FlowRelease("v$cleanVer", dateLabel, dateKey, "APKPure", href, isDirectDownload = false))
                             apkPureCount++
                         }
                         if (apkPureCount >= 6) break
@@ -423,7 +425,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 3. APKMirror (hasta 6 versiones con fecha UTC exacta)
             txtStatus.text = "Consultando APKMirror..."
             val apkMirrorUrls = listOf(
                 "https://www.apkmirror.com/apk/cablevision-fibertel/flow-android-tv-android-tv/",
@@ -439,26 +440,14 @@ class MainActivity : AppCompatActivity() {
                     val rows = doc.select("div.appRow")
                     for (row in rows) {
                         val linkEl = row.selectFirst("a.fontBlack, h5.appRowTitle a") ?: continue
-                        val title = linkEl.text().trim()
-                        val cleanVer = extractNumericVersion(title)
+                        val cleanVer = extractNumericVersion(linkEl.text().trim())
                         val href = linkEl.absUrl("href")
-
                         val dateEl = row.selectFirst("span.dateyear_utc")
-                        val rawDate = dateEl?.attr("data-utcdate")?.ifEmpty { dateEl.text() }
-                            ?: row.text()
+                        val rawDate = dateEl?.attr("data-utcdate")?.ifEmpty { dateEl.text() } ?: row.text()
                         val (dateLabel, dateKey) = parseReleaseDate(rawDate)
 
                         if (cleanVer.isNotEmpty() && href.contains("flow") && results.none { it.source == "APKMirror" && extractNumericVersion(it.versionName) == cleanVer }) {
-                            results.add(
-                                FlowRelease(
-                                    versionName = "v$cleanVer",
-                                    releaseDate = dateLabel,
-                                    dateSortKey = dateKey,
-                                    source = "APKMirror",
-                                    targetUrl = href,
-                                    isDirectDownload = false
-                                )
-                            )
+                            results.add(FlowRelease("v$cleanVer", dateLabel, dateKey, "APKMirror", href, isDirectDownload = false))
                             apkMirrorCount++
                         }
                         if (apkMirrorCount >= 6) break
@@ -467,11 +456,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (results.isEmpty()) {
-                txtStatus.text = "Sin resultados (${debugNotes.joinToString(" | ")})."
+                txtStatus.text = "No se encontraron versiones disponibles en este momento."
                 return@launch
             }
 
-            // Ordenar por fecha de liberación descendente (más actual primero) y desempatar por número de versión
             val sortedReleases = results
                 .sortedWith(
                     compareByDescending<FlowRelease> { it.dateSortKey }
@@ -488,7 +476,6 @@ class MainActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { setMargins(0, 8, 0, 8) }
-
                     setOnClickListener { startUpdateFlow(release) }
                 }
                 listContainer.addView(itemBtn)
@@ -497,7 +484,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-        private fun fetchFromOpenCatalog(candidates: List<String>, debugNotes: MutableList<String>): List<FlowRelease> {
+        private fun fetchFromOpenCatalog(candidates: List<String>): List<FlowRelease> {
         val list = mutableListOf<FlowRelease>()
         for (pkg in candidates) {
             try {
@@ -516,7 +503,7 @@ class MainActivity : AppCompatActivity() {
                         val rawDate = data.optString("updated").ifEmpty { data.optString("added") }
                         val (dateLabel, dateKey) = parseReleaseDate(rawDate)
                         if (verName.isNotEmpty() && apkPath.isNotEmpty() && list.none { it.versionName == "v$verName" }) {
-                            list.add(FlowRelease("v$verName", dateLabel, dateKey, "Catálogo TV", apkPath, null, isDirectDownload = true))
+                            list.add(FlowRelease("v$verName", dateLabel, dateKey, "Catálogo TV", apkPath, isDirectDownload = true))
                         }
                     }
 
@@ -535,7 +522,7 @@ class MainActivity : AppCompatActivity() {
                                     val rawDate = node.optString("updated").ifEmpty { node.optString("added") }
                                     val (dateLabel, dateKey) = parseReleaseDate(rawDate)
                                     if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName == "v$vName" }) {
-                                        list.add(FlowRelease("v$vName", dateLabel, dateKey, "Catálogo TV", vPath, null, isDirectDownload = true))
+                                        list.add(FlowRelease("v$vName", dateLabel, dateKey, "Catálogo TV", vPath, isDirectDownload = true))
                                     }
                                     if (list.size >= 10) break
                                 }
@@ -552,58 +539,82 @@ class MainActivity : AppCompatActivity() {
     private fun startUpdateFlow(release: FlowRelease) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             txtStatus.text = "Activa 'Instalar aplicaciones desconocidas' para Flow Updater y vuelve atrás."
-            val intent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:$packageName")
-            )
-            startActivity(intent)
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
             return
         }
 
         lifecycleScope.launch {
             progressBar.progress = 0
             cleanTempUpdates()
-            val downloadedFile: File?
+            var lastDiagnostic = ""
 
-            if (release.isDirectDownload) {
-                txtStatus.text = "Descargando ${release.versionName}..."
-                downloadedFile = withContext(Dispatchers.IO) {
-                    downloadDirectFile(release.targetUrl, "https://apkpure.com/", "")
+            val validDownload: Pair<File, PackageKind>? = if (release.isDirectDownload) {
+                txtStatus.text = "Descargando ${release.versionName} (directo)..."
+                withContext(Dispatchers.IO) {
+                    val (f, err) = downloadViaOkHttp(release.targetUrl, "https://apkpure.com/", "")
+                    lastDiagnostic = err
+                    if (f != null) Pair(f, inspectPackageArchive(f)) else null
                 }
             } else {
-                txtStatus.text = "Navegando página oficial de descarga (${release.source})..."
-                val captured = withTimeoutOrNull(35_000L) {
-                    captureDownloadViaBrowser(release.targetUrl)
+                // Estrategia multi-nivel: 1) WebView + OkHttp, 2) Reintento WebView + DownloadManager nativo
+                txtStatus.text = "Resolviendo enlace en ${release.source} (Paso 1/2)..."
+                val captured1 = withTimeoutOrNull(35_000L) { captureDownloadViaBrowser(release.targetUrl) }
+
+                var resolved: Pair<File, PackageKind>? = null
+                if (captured1 != null) {
+                    txtStatus.text = "Descargando binario desde ${release.source}..."
+                    resolved = withContext(Dispatchers.IO) {
+                        val (f, err) = downloadViaOkHttp(captured1.url, captured1.referer, captured1.cookies)
+                        lastDiagnostic = err
+                        if (f != null) {
+                            val kind = inspectPackageArchive(f)
+                            if (kind != PackageKind.INVALID) Pair(f, kind) else {
+                                lastDiagnostic = "Archivo no ZIP válido (${f.length() / 1024} KB)"
+                                null
+                            }
+                        } else null
+                    }
+
+                    // Fallback Nivel 3: DownloadManager nativo de Android con las mismas cookies y User-Agent
+                    if (resolved == null) {
+                        txtStatus.text = "Reintentando descarga con motor nativo del sistema..."
+                        resolved = withContext(Dispatchers.IO) {
+                            val (dmFile, dmErr) = downloadViaSystemDownloadManager(captured1)
+                            lastDiagnostic = dmErr
+                            if (dmFile != null) {
+                                val kind = inspectPackageArchive(dmFile)
+                                if (kind != PackageKind.INVALID) Pair(dmFile, kind) else null
+                            } else null
+                        }
+                    }
+                } else {
+                    lastDiagnostic = "Timeout interceptando botón de descarga en ${release.source}"
                 }
-                if (captured == null) {
-                    cleanTempUpdates()
-                    txtStatus.text = "No se pudo interceptar el enlace de descarga en ${release.source}. Temporales limpiados."
-                    return@launch
-                }
-                txtStatus.text = "Descargando binario desde ${release.source}..."
-                downloadedFile = withContext(Dispatchers.IO) {
-                    downloadDirectFile(captured.url, captured.referer, captured.cookies)
-                }
+                resolved
             }
 
-            if (downloadedFile == null) {
+            if (validDownload == null || validDownload.second == PackageKind.INVALID) {
                 cleanTempUpdates()
-                txtStatus.text = "El servidor (${release.source}) bloqueó o corrompió la descarga. Temporales limpiados."
+                txtStatus.text = "Fallo en ${release.source}: $lastDiagnostic. Temporales limpiados."
                 return@launch
             }
 
+            val (packageFile, packageKind) = validDownload
+
+            // Solo desinstalación previa cuando ya tenemos el paquete nuevo 100% íntegro y verificado
             val installed = getInstalledFlowPackage()
             if (installed != null) {
-                txtStatus.text = "Confirma la desinstalación de la versión actual..."
-                val uninstallIntent = Intent(Intent.ACTION_DELETE).apply {
-                    data = Uri.parse("package:${installed.first}")
-                }
-                startActivity(uninstallIntent)
+                txtStatus.text = "Paquete listo. Confirma desinstalar versión anterior..."
+                startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${installed.first}")))
                 delay(2500)
             }
 
-            txtStatus.text = "Abriendo instalador para ${release.versionName}..."
-            installPackageFile(downloadedFile)
+            txtStatus.text = "Instalando ${release.versionName} (${packageFile.length() / (1024 * 1024)} MB)..."
+            if (packageKind == PackageKind.SPLIT_BUNDLE) {
+                installSplitBundle(packageFile)
+            } else {
+                installSingleApk(packageFile)
+            }
         }
     }
 
@@ -640,17 +651,17 @@ class MainActivity : AppCompatActivity() {
                                 var variantLink = document.querySelector("div.variants-table a.accent_color, a[href*='-android-apk-download/']");
                                 if (variantLink && !document.querySelector("a.downloadButton")) {
                                     variantLink.click();
-                                    return "clicked_variant";
+                                    return "variant";
                                 }
                                 var dlBtn = document.querySelector("a#download_link, a.download-start-btn, a.downloadButton, a[href*='download.php?id=']");
                                 if (dlBtn) {
                                     dlBtn.click();
-                                    return "clicked_download";
+                                    return "download";
                                 }
                                 var hereLink = document.querySelector("a[data-google-vignette='false'][href*='download'], p a[href*='download.php']");
                                 if (hereLink) {
                                     hereLink.click();
-                                    return "clicked_here";
+                                    return "here";
                                 }
                                 return "waiting";
                             })();
@@ -663,11 +674,11 @@ class MainActivity : AppCompatActivity() {
             activeWebView.loadUrl(startUrl)
         }
 
-    private fun downloadDirectFile(directUrl: String, referer: String, cookies: String): File? {
-        cleanTempUpdates()
+    private fun downloadViaOkHttp(directUrl: String, referer: String, cookies: String): Pair<File?, String> {
         val dir = File(cacheDir, "updates").apply { mkdirs() }
-        val tempFile = File(dir, "flow_download.tmp")
-        try {
+        val tempFile = File(dir, "flow_download.pkg")
+        if (tempFile.exists()) tempFile.delete()
+        return try {
             val reqBuilder = Request.Builder()
                 .url(directUrl)
                 .header("User-Agent", fireTvUserAgent)
@@ -675,110 +686,133 @@ class MainActivity : AppCompatActivity() {
             if (referer.isNotEmpty()) reqBuilder.header("Referer", referer)
             if (cookies.isNotEmpty()) reqBuilder.header("Cookie", cookies)
 
-            val response = client.newCall(reqBuilder.build()).execute()
-            if (!response.isSuccessful) {
-                cleanTempUpdates()
-                return null
-            }
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Pair(null, "HTTP ${response.code}")
+                }
+                val body = response.body ?: return Pair(null, "Respuesta vacía")
+                val contentType = response.header("Content-Type") ?: "desconocido"
+                if (contentType.contains("text/html", ignoreCase = true)) {
+                    return Pair(null, "Bloqueo HTML ($contentType)")
+                }
 
-            val body = response.body ?: run {
-                cleanTempUpdates()
-                return null
-            }
-            val contentType = response.header("Content-Type") ?: ""
-            if (contentType.contains("text/html", ignoreCase = true)) {
-                cleanTempUpdates()
-                return null
-            }
-
-            val contentLength = body.contentLength()
-            body.byteStream().use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    val buffer = ByteArray(8192)
-                    var bytesRead: Int
-                    var totalRead = 0L
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
-                        output.write(buffer, 0, bytesRead)
-                        totalRead += bytesRead
-                        if (contentLength > 0) {
-                            val pct = ((totalRead * 100) / contentLength).toInt()
-                            runOnUiThread { progressBar.progress = pct }
+                val contentLength = body.contentLength()
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(8192)
+                        var bytesRead: Int
+                        var totalRead = 0L
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            totalRead += bytesRead
+                            if (contentLength > 0) {
+                                val pct = ((totalRead * 100) / contentLength).toInt()
+                                runOnUiThread { progressBar.progress = pct }
+                            }
                         }
                     }
                 }
+                Pair(tempFile, "OK (${tempFile.length() / 1024} KB)")
             }
-
-            if (isValidApkFile(tempFile)) {
-                val apkFile = File(dir, "flow_update.apk")
-                if (apkFile.exists()) apkFile.delete()
-                tempFile.renameTo(apkFile)
-                return apkFile
-            }
-
-            var hasInnerApks = false
-            try {
-                ZipInputStream(tempFile.inputStream()).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                            hasInnerApks = true
-                            break
-                        }
-                        entry = zis.nextEntry
-                    }
-                }
-            } catch (_: Exception) { }
-
-            if (hasInnerApks) {
-                val xapkFile = File(dir, "flow_update.xapk")
-                if (xapkFile.exists()) xapkFile.delete()
-                tempFile.renameTo(xapkFile)
-                return xapkFile
-            }
-
-            cleanTempUpdates()
-            return null
         } catch (e: Exception) {
-            e.printStackTrace()
-            cleanTempUpdates()
-            return null
+            Pair(null, e.message ?: "Error de red")
         }
     }
 
-    private fun installPackageFile(file: File) {
-        if (file.name.endsWith(".xapk") || file.name.endsWith(".apkm")) {
-            installSplitBundle(file)
-        } else {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun downloadViaSystemDownloadManager(captured: CapturedDownload): Pair<File?, String> {
+        return try {
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val fileName = "flow_dm_${System.currentTimeMillis()}.pkg"
+            val destFile = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName)
+            if (destFile.exists()) destFile.delete()
+
+            val request = DownloadManager.Request(Uri.parse(captured.url)).apply {
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_HIDDEN)
+                addRequestHeader("User-Agent", captured.userAgent.ifEmpty { fireTvUserAgent })
+                if (captured.referer.isNotEmpty()) addRequestHeader("Referer", captured.referer)
+                if (captured.cookies.isNotEmpty()) addRequestHeader("Cookie", captured.cookies)
+                setDestinationUri(Uri.fromFile(destFile))
             }
-            startActivity(intent)
+
+            val downloadId = dm.enqueue(request)
+            var attempts = 0
+            while (attempts < 90) {
+                Thread.sleep(1000)
+                attempts++
+                val query = DownloadManager.Query().setFilterById(downloadId)
+                dm.query(query)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                        val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                        val soFar = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                        if (total > 0) {
+                            val pct = ((soFar * 100) / total).toInt()
+                            runOnUiThread { progressBar.progress = pct }
+                        }
+                        if (status == DownloadManager.STATUS_SUCCESSFUL && destFile.exists()) {
+                            return Pair(destFile, "OK DM")
+                        } else if (status == DownloadManager.STATUS_FAILED) {
+                            val reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
+                            return Pair(null, "DM Error $reason")
+                        }
+                    }
+                }
+            }
+            dm.remove(downloadId)
+            Pair(null, "DM Timeout")
+        } catch (e: Exception) {
+            Pair(null, "DM Excepción: ${e.message}")
         }
+    }
+
+    private fun installSingleApk(file: File) {
+        val dir = File(cacheDir, "updates").apply { mkdirs() }
+        val apkFile = File(dir, "flow_single.apk")
+        file.copyTo(apkFile, overwrite = true)
+
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 
     private fun installSplitBundle(bundleFile: File) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 withContext(Dispatchers.Main) {
-                    txtStatus.text = "Extrayendo y verificando paquetes del bundle..."
+                    txtStatus.text = "Extrayendo y ordenando APKs compatibles..."
                 }
                 val extractDir = File(cacheDir, "updates/extracted").apply {
                     deleteRecursively()
                     mkdirs()
                 }
-                val apkFiles = mutableListOf<File>()
+                val supportedAbis = Build.SUPPORTED_ABIS.map { it.replace("-", "_") }
+                val allAbis = listOf("armeabi_v7a", "arm64_v8a", "x86", "x86_64")
+                val baseApks = mutableListOf<File>()
+                val splitApks = mutableListOf<File>()
 
                 ZipInputStream(bundleFile.inputStream()).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
                         if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                            val outApk = File(extractDir, File(entry.name).name)
+                            val fileName = File(entry.name).name
+                            val outApk = File(extractDir, fileName)
                             FileOutputStream(outApk).use { zis.copyTo(it) }
-                            if (isValidApkFile(outApk)) {
-                                apkFiles.add(outApk)
+
+                            val lower = fileName.lowercase()
+                            val matchedAbi = allAbis.firstOrNull { lower.contains(it) }
+                            val isAbiCompatible = matchedAbi == null || supportedAbis.any { it.equals(matchedAbi, ignoreCase = true) }
+
+                            if (isAbiCompatible && inspectPackageArchive(outApk) == PackageKind.SINGLE_APK) {
+                                // El APK base siempre va primero en la sesión de PackageInstaller
+                                if (!lower.startsWith("config.") && !lower.contains("split_config")) {
+                                    baseApks.add(outApk)
+                                } else {
+                                    splitApks.add(outApk)
+                                }
                             } else {
                                 outApk.delete()
                             }
@@ -787,10 +821,19 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                if (apkFiles.isEmpty()) {
+                val orderedApks = baseApks + splitApks
+                if (orderedApks.isEmpty()) {
                     cleanTempUpdates()
                     withContext(Dispatchers.Main) {
-                        txtStatus.text = "El servidor devolvió un archivo falso/corrupto (sin APK válido). Temporales limpiados."
+                        txtStatus.text = "Bundle sin APKs compatibles para este Fire Stick. Temporales limpiados."
+                    }
+                    return@launch
+                }
+
+                // Si solo hay un APK base sin splits, usar el instalador estándar directo
+                if (orderedApks.size == 1) {
+                    withContext(Dispatchers.Main) {
+                        installSingleApk(orderedApks.first())
                     }
                     return@launch
                 }
@@ -800,7 +843,7 @@ class MainActivity : AppCompatActivity() {
                 val sessionId = installer.createSession(params)
                 val session = installer.openSession(sessionId)
 
-                for (apk in apkFiles) {
+                for (apk in orderedApks) {
                     apk.inputStream().use { input ->
                         session.openWrite(apk.name, 0, apk.length()).use { output ->
                             input.copyTo(output)
