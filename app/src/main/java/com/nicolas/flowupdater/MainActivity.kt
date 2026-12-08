@@ -93,7 +93,6 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        // WebView activo de 1x1 px (Fire OS congela WebViews en View.GONE)
         activeWebView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(1, 1)
             alpha = 0.01f
@@ -197,13 +196,11 @@ class MainActivity : AppCompatActivity() {
             val results = mutableListOf<FlowRelease>()
             val debugNotes = mutableListOf<String>()
 
-            // 1. Fuente principal: Repositorio abierto Aptoide TV (APK directo sin Cloudflare)
             val repoReleases = withContext(Dispatchers.IO) {
                 fetchFromOpenCatalog(debugNotes)
             }
             results.addAll(repoReleases)
 
-            // 2. Respaldo: APKPure vía WebView activo
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKPure..."
                 val urls = listOf(
@@ -231,7 +228,6 @@ class MainActivity : AppCompatActivity() {
                 if (results.isEmpty()) debugNotes.add("APKPure sin coincidencias")
             }
 
-            // 3. Respaldo: APKMirror vía WebView activo
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKMirror..."
                 val html = loadHtmlViaWebView("https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv/")
@@ -478,4 +474,26 @@ class MainActivity : AppCompatActivity() {
 
                 for (apk in apkFiles) {
                     apk.inputStream().use { input ->
-                        session.openWrite(apk.name, 0, apk.length()).use { outpu
+                        session.openWrite(apk.name, 0, apk.length()).use { output ->
+                            input.copyTo(output)
+                            session.fsync(output)
+                        }
+                    }
+                }
+
+                val callbackIntent = Intent(this@MainActivity, MainActivity::class.java)
+                val pendingIntent = PendingIntent.getActivity(
+                    this@MainActivity,
+                    sessionId,
+                    callbackIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                session.commit(pendingIntent.intentSender)
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    txtStatus.text = "Error instalando bundle: ${e.message}"
+                }
+            }
+        }
+    }
+}
