@@ -43,7 +43,6 @@ data class FlowRelease(
 
 class MainActivity : AppCompatActivity() {
 
-    // Lista amplia de posibles package names históricos, actuales y futuros
     private val knownFlowPackages = listOf(
         "ar.com.flow.androidtv",
         "ar.com.personal.flow.tv",
@@ -72,12 +71,62 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setupUi()
         checkInstalledFlow()
-        fetchLatestVersions()
+        if (!handleInstallerIntent(intent)) {
+            cleanTempUpdates()
+            fetchLatestVersions()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleInstallerIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
         checkInstalledFlow()
+    }
+
+    private fun handleInstallerIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)
+        if (status == -999) return false
+
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirmIntent != null) {
+                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(confirmIntent)
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                cleanTempUpdates()
+                txtStatus.text = "¡Flow Android TV instalado y archivos temporales eliminados!"
+                checkInstalledFlow()
+            }
+            else -> {
+                cleanTempUpdates()
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Cancelado/Error ($status)"
+                txtStatus.text = "Instalación no completada ($msg). Temporales limpiados."
+            }
+        }
+        return true
+    }
+
+    private fun cleanTempUpdates() {
+        try {
+            val updatesDir = File(cacheDir, "updates")
+            if (updatesDir.exists()) {
+                updatesDir.deleteRecursively()
+            }
+        } catch (_: Exception) { }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -152,7 +201,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
-    // Combina paquetes conocidos + cualquier paquete instalado en el Fire TV que contenga "flow"
     private fun getCandidatePackages(): List<String> {
         val candidates = linkedSetOf<String>()
         candidates.addAll(knownFlowPackages)
@@ -187,6 +235,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun extractNumericVersion(text: String): String {
+        val match = Regex("""\d+(?:\.\d+)+""").find(text)
+        return match?.value ?: ""
+    }
+
+    private fun versionSortKey(versionStr: String): Long {
+        val parts = extractNumericVersion(versionStr).split(".").mapNotNull { it.toLongOrNull() }
+        var score = 0L
+        for (i in 0 until 4) {
+            val part = parts.getOrElse(i) { 0L }
+            score = score * 10000L + part
+        }
+        return score
+    }
+
     private suspend fun loadHtmlViaWebView(targetUrl: String): String =
         suspendCancellableCoroutine { cont ->
             activeWebView.webViewClient = object : WebViewClient() {
@@ -208,10 +271,9 @@ class MainActivity : AppCompatActivity() {
             }
             activeWebView.loadUrl(targetUrl)
         }
-
-    private fun fetchLatestVersions() {
+            private fun fetchLatestVersions() {
         lifecycleScope.launch {
-            txtStatus.text = "Buscando en múltiples fuentes (Best-Effort)..."
+            txtStatus.text = "Buscando últimas 5 versiones..."
             listContainer.removeAllViews()
             progressBar.progress = 0
 
@@ -219,13 +281,13 @@ class MainActivity : AppCompatActivity() {
             val debugNotes = mutableListOf<String>()
             val candidates = getCandidatePackages()
 
-            // 1. Catálogo abierto (por package name exacto + búsqueda abierta por nombre)
+            // 1. Catálogo abierto
             val repoReleases = withContext(Dispatchers.IO) {
                 fetchFromOpenCatalog(candidates, debugNotes)
             }
             results.addAll(repoReleases)
 
-            // 2. APKPure (múltiples rutas e idiomas para cada package candidato)
+            // 2. APKPure (rutas múltiples + CDN directo)
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKPure..."
                 val apkPureUrls = mutableListOf<Pair<String, String>>()
@@ -235,35 +297,38 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 for ((pkg, url) in apkPureUrls) {
-                    if (results.size >= 5) break
+                    if (results.size >= 6) break
                     val html = loadHtmlViaWebView(url)
                     if (html.isNotEmpty()) {
                         val doc = Jsoup.parse(html, "https://apkpure.com")
                         val items = doc.select("a.ver_download_link, ul.ver-wrap li a, a[data-dt-version]")
                         for (el in items) {
-                            val ver = el.attr("data-dt-version").ifEmpty {
+                            val rawVer = el.attr("data-dt-version").ifEmpty {
                                 el.select(".ver-item-n").text().ifEmpty { el.text().trim() }
                             }
+                            val cleanVer = extractNumericVersion(rawVer)
+                            if (cleanVer.isEmpty()) continue
+
                             val verCode = el.attr("data-dt-versioncode")
                             val href = el.absUrl("href")
 
-                            if (ver.isNotEmpty() && results.none { it.versionName.contains(ver) }) {
+                            if (results.none { extractNumericVersion(it.versionName) == cleanVer }) {
                                 if (verCode.isNotEmpty()) {
-                                    val apkCdn = "https://d.apkpure.com/b/APK/$pkg?versionCode=$verCode"
                                     val xapkCdn = "https://d.apkpure.com/b/XAPK/$pkg?versionCode=$verCode"
-                                    results.add(FlowRelease("v$ver", "APKPure CDN", apkCdn, xapkCdn, isDirectDownload = true))
+                                    val apkCdn = "https://d.apkpure.com/b/APK/$pkg?versionCode=$verCode"
+                                    results.add(FlowRelease("v$cleanVer", "APKPure", xapkCdn, apkCdn, isDirectDownload = true))
                                 } else if (href.isNotEmpty()) {
-                                    results.add(FlowRelease("v$ver", "APKPure", href, null, isDirectDownload = false))
+                                    results.add(FlowRelease("v$cleanVer", "APKPure", href, null, isDirectDownload = false))
                                 }
                             }
-                            if (results.size >= 5) break
+                            if (results.size >= 6) break
                         }
                     }
                 }
                 if (results.isEmpty()) debugNotes.add("APKPure sin nodos")
             }
 
-            // 3. APKMirror (múltiples desarrolladores y slugs)
+            // 3. APKMirror
             if (results.size < 5) {
                 txtStatus.text = "Consultando APKMirror..."
                 val apkMirrorUrls = listOf(
@@ -273,25 +338,26 @@ class MainActivity : AppCompatActivity() {
                     "https://www.apkmirror.com/apk/telecom-argentina-s-a/flow-android-tv-android-tv/"
                 )
                 for (u in apkMirrorUrls) {
-                    if (results.size >= 5) break
+                    if (results.size >= 6) break
                     val html = loadHtmlViaWebView(u)
                     if (html.isNotEmpty()) {
                         val doc = Jsoup.parse(html, "https://www.apkmirror.com")
                         val rows = doc.select("div.appRow a.fontBlack, h5.appRowTitle a")
                         for (el in rows) {
                             val title = el.text().trim()
+                            val cleanVer = extractNumericVersion(title)
                             val href = el.absUrl("href")
-                            if (href.contains("flow") && results.none { it.targetUrl == href || it.versionName == title }) {
-                                results.add(FlowRelease(title, "APKMirror", href, null, isDirectDownload = false))
+                            if (cleanVer.isNotEmpty() && href.contains("flow") && results.none { extractNumericVersion(it.versionName) == cleanVer }) {
+                                results.add(FlowRelease("v$cleanVer", "APKMirror", href, null, isDirectDownload = false))
                             }
-                            if (results.size >= 5) break
+                            if (results.size >= 6) break
                         }
                     }
                 }
                 if (results.isEmpty()) debugNotes.add("APKMirror sin nodos")
             }
 
-            // 4. Uptodown (respaldo adicional)
+            // 4. Uptodown
             if (results.size < 5) {
                 txtStatus.text = "Consultando Uptodown..."
                 val uptodownUrls = listOf(
@@ -299,18 +365,19 @@ class MainActivity : AppCompatActivity() {
                     "https://flow-android-tv.en.uptodown.com/android/versions"
                 )
                 for (u in uptodownUrls) {
-                    if (results.size >= 5) break
+                    if (results.size >= 6) break
                     val html = loadHtmlViaWebView(u)
                     if (html.isNotEmpty()) {
                         val doc = Jsoup.parse(html, u)
                         val rows = doc.select("div#versions-items-list div[data-url], div.version")
                         for (el in rows) {
-                            val ver = el.select("span.version").text().ifEmpty { el.text().trim() }
+                            val rawVer = el.select("span.version").text().ifEmpty { el.text().trim() }
+                            val cleanVer = extractNumericVersion(rawVer)
                             val href = el.attr("data-url").ifEmpty { el.select("a").firstOrNull()?.absUrl("href") ?: "" }
-                            if (ver.isNotEmpty() && href.isNotEmpty() && results.none { it.versionName.contains(ver) }) {
-                                results.add(FlowRelease("v$ver", "Uptodown", href, null, isDirectDownload = false))
+                            if (cleanVer.isNotEmpty() && href.isNotEmpty() && results.none { extractNumericVersion(it.versionName) == cleanVer }) {
+                                results.add(FlowRelease("v$cleanVer", "Uptodown", href, null, isDirectDownload = false))
                             }
-                            if (results.size >= 5) break
+                            if (results.size >= 6) break
                         }
                     }
                 }
@@ -321,8 +388,13 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
+            // Ordenar de la versión más nueva a la más vieja
+            val sortedReleases = results
+                .sortedByDescending { versionSortKey(it.versionName) }
+                .take(5)
+
             txtStatus.text = "Selecciona una versión para descargar e instalar:"
-            results.take(5).forEachIndexed { index, release ->
+            sortedReleases.forEachIndexed { index, release ->
                 val itemBtn = Button(this@MainActivity).apply {
                     text = "${index + 1}. Flow Android TV ${release.versionName}  [${release.source}]"
                     isFocusable = true
@@ -341,8 +413,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetchFromOpenCatalog(candidates: List<String>, debugNotes: MutableList<String>): List<FlowRelease> {
         val list = mutableListOf<FlowRelease>()
-
-        // Paso A: Probar package names directos
         for (pkg in candidates) {
             try {
                 val apiUrl = "https://ws75.aptoide.com/api/7/app/getMeta?package_name=$pkg"
@@ -355,7 +425,7 @@ class MainActivity : AppCompatActivity() {
 
                     val latestFile = data.optJSONObject("file")
                     if (latestFile != null) {
-                        val verName = latestFile.optString("vername")
+                        val verName = extractNumericVersion(latestFile.optString("vername"))
                         val apkPath = latestFile.optString("path")
                         if (verName.isNotEmpty() && apkPath.isNotEmpty() && list.none { it.versionName == "v$verName" }) {
                             list.add(FlowRelease("v$verName", "Catálogo TV", apkPath, null, isDirectDownload = true))
@@ -371,7 +441,7 @@ class MainActivity : AppCompatActivity() {
                             if (nodes != null) {
                                 for (i in 0 until nodes.length()) {
                                     val f = nodes.getJSONObject(i).optJSONObject("file") ?: continue
-                                    val vName = f.optString("vername")
+                                    val vName = extractNumericVersion(f.optString("vername"))
                                     val vPath = f.optString("path")
                                     if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName == "v$vName" }) {
                                         list.add(FlowRelease("v$vName", "Catálogo TV", vPath, null, isDirectDownload = true))
@@ -384,37 +454,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) { }
             if (list.size >= 5) return list
-        }
-
-        // Paso B: Si sigue vacío, búsqueda dinámica por nombre ("Flow Android TV")
-        if (list.isEmpty()) {
-            try {
-                val searchUrl = "https://ws75.aptoide.com/api/7/apps/search?query=Flow+Android+TV&limit=10"
-                val req = Request.Builder().url(searchUrl).header("User-Agent", fireTvUserAgent).build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val sJson = JSONObject(resp.body?.string() ?: return@use)
-                        val items = sJson.optJSONObject("datalist")?.optJSONArray("list")
-                        if (items != null) {
-                            for (i in 0 until items.length()) {
-                                val app = items.getJSONObject(i)
-                                val pkg = app.optString("package").lowercase()
-                                if (pkg.contains("flow") && (pkg.contains("tv") || pkg.contains("cablevision") || pkg.contains("personal"))) {
-                                    val f = app.optJSONObject("file") ?: continue
-                                    val vName = f.optString("vername")
-                                    val vPath = f.optString("path")
-                                    if (vName.isNotEmpty() && vPath.isNotEmpty() && list.none { it.versionName == "v$vName" }) {
-                                        list.add(FlowRelease("v$vName ($pkg)", "Catálogo Search", vPath, null, isDirectDownload = true))
-                                    }
-                                }
-                                if (list.size >= 5) break
-                            }
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                debugNotes.add("Catálogo err: ${e.javaClass.simpleName}")
-            }
         }
         return list
     }
@@ -432,7 +471,8 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             progressBar.progress = 0
-            var downloadedFile: File?
+            cleanTempUpdates()
+            val downloadedFile: File?
 
             if (release.isDirectDownload) {
                 txtStatus.text = "Descargando ${release.versionName}..."
@@ -444,13 +484,14 @@ class MainActivity : AppCompatActivity() {
                 txtStatus.text = "Resolviendo descarga de ${release.versionName}..."
                 val detailHtml = loadHtmlViaWebView(release.targetUrl)
                 val cookies = CookieManager.getInstance().getCookie(release.targetUrl) ?: ""
-                                downloadedFile = withContext(Dispatchers.IO) {
+                downloadedFile = withContext(Dispatchers.IO) {
                     downloadBinaryFromHtml(detailHtml, release.targetUrl, cookies)
                 }
             }
 
             if (downloadedFile == null) {
-                txtStatus.text = "Falló la descarga desde ${release.source}. Prueba otra versión."
+                cleanTempUpdates()
+                txtStatus.text = "Falló la descarga desde ${release.source}. Temporales limpiados."
                 return@launch
             }
 
@@ -478,6 +519,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadDirectFile(directUrl: String, referer: String, cookies: String): File? {
+        cleanTempUpdates()
+        val dir = File(cacheDir, "updates").apply { mkdirs() }
+        val tempFile = File(dir, "flow_download.tmp")
         try {
             val reqBuilder = Request.Builder()
                 .url(directUrl)
@@ -486,24 +530,24 @@ class MainActivity : AppCompatActivity() {
             if (cookies.isNotEmpty()) reqBuilder.header("Cookie", cookies)
 
             val response = client.newCall(reqBuilder.build()).execute()
-            if (!response.isSuccessful) return null
+            if (!response.isSuccessful) {
+                cleanTempUpdates()
+                return null
+            }
 
-            val body = response.body ?: return null
+            val body = response.body ?: run {
+                cleanTempUpdates()
+                return null
+            }
             val contentType = response.header("Content-Type") ?: ""
-            if (contentType.contains("text/html", ignoreCase = true)) return null
+            if (contentType.contains("text/html", ignoreCase = true)) {
+                cleanTempUpdates()
+                return null
+            }
 
             val contentLength = body.contentLength()
-            val dir = File(cacheDir, "updates").apply { mkdirs() }
-            val contentDisp = response.header("Content-Disposition") ?: ""
-            val isBundle = directUrl.contains("xapk", true) ||
-                directUrl.contains("apkm", true) ||
-                contentDisp.contains("xapk", true) ||
-                contentDisp.contains("apkm", true)
-
-            val outFile = File(dir, if (isBundle) "flow_update.xapk" else "flow_update.apk")
-
             body.byteStream().use { input ->
-                FileOutputStream(outFile).use { output ->
+                FileOutputStream(tempFile).use { output ->
                     val buffer = ByteArray(8192)
                     var bytesRead: Int
                     var totalRead = 0L
@@ -517,10 +561,32 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            if (outFile.length() < 500_000L) return null
-            return outFile
+            if (tempFile.length() < 500_000L) {
+                cleanTempUpdates()
+                return null
+            }
+
+            var containsInnerApks = false
+            try {
+                ZipInputStream(tempFile.inputStream()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
+                            containsInnerApks = true
+                            break
+                        }
+                        entry = zis.nextEntry
+                    }
+                }
+            } catch (_: Exception) { }
+
+            val finalFile = File(dir, if (containsInnerApks) "flow_update.xapk" else "flow_update.apk")
+            if (finalFile.exists()) finalFile.delete()
+            tempFile.renameTo(finalFile)
+            return finalFile
         } catch (e: Exception) {
             e.printStackTrace()
+            cleanTempUpdates()
             return null
         }
     }
@@ -542,6 +608,9 @@ class MainActivity : AppCompatActivity() {
     private fun installSplitBundle(bundleFile: File) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                withContext(Dispatchers.Main) {
+                    txtStatus.text = "Extrayendo paquetes del bundle XAPK..."
+                }
                 val extractDir = File(cacheDir, "updates/extracted").apply {
                     deleteRecursively()
                     mkdirs()
@@ -551,13 +620,21 @@ class MainActivity : AppCompatActivity() {
                 ZipInputStream(bundleFile.inputStream()).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
-                        if (!entry.isDirectory && entry.name.endsWith(".apk")) {
+                        if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
                             val outApk = File(extractDir, File(entry.name).name)
                             FileOutputStream(outApk).use { zis.copyTo(it) }
                             apkFiles.add(outApk)
                         }
                         entry = zis.nextEntry
                     }
+                }
+
+                if (apkFiles.isEmpty()) {
+                    cleanTempUpdates()
+                    withContext(Dispatchers.Main) {
+                        txtStatus.text = "El paquete XAPK no contiene APKs válidos. Temporales limpiados."
+                    }
+                    return@launch
                 }
 
                 val installer = packageManager.packageInstaller
@@ -574,7 +651,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                val callbackIntent = Intent(this@MainActivity, MainActivity::class.java)
+                cleanTempUpdates()
+
+                val callbackIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
+                    action = "com.nicolas.flowupdater.INSTALL_COMPLETE"
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
                 val pendingIntent = PendingIntent.getActivity(
                     this@MainActivity,
                     sessionId,
@@ -583,6 +665,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 session.commit(pendingIntent.intentSender)
             } catch (e: Exception) {
+                cleanTempUpdates()
                 withContext(Dispatchers.Main) {
                     txtStatus.text = "Error instalando bundle: ${e.message}"
                 }
