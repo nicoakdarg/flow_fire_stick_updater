@@ -132,7 +132,7 @@ class MainActivity : AppCompatActivity() {
             else -> {
                 cleanTempUpdates()
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Código $status"
-                txtStatus.text = "Instalación cancelada o rechazada ($msg). Temporales limpiados."
+                txtStatus.text = "Sistema rechazó instalación: $msg (código $status)"
             }
         }
         return true
@@ -483,7 +483,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-        private fun fetchFromOpenCatalog(candidates: List<String>): List<FlowRelease> {
+    private fun fetchFromOpenCatalog(candidates: List<String>): List<FlowRelease> {
         val list = mutableListOf<FlowRelease>()
         for (pkg in candidates) {
             try {
@@ -555,8 +555,8 @@ class MainActivity : AppCompatActivity() {
                     if (f != null) Pair(f, inspectPackageArchive(f)) else null
                 }
             } else {
-                txtStatus.text = "Resolviendo enlace en ${release.source}..."
-                val captured1 = withTimeoutOrNull(35_000L) { captureDownloadViaBrowser(release.targetUrl) }
+                txtStatus.text = "Navegando ${release.source} (puede tardar 15-30s por Cloudflare)..."
+                val captured1 = withTimeoutOrNull(65_000L) { captureDownloadViaBrowser(release.targetUrl) }
 
                 var resolved: Pair<File, PackageKind>? = null
                 if (captured1 != null) {
@@ -585,7 +585,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } else {
-                    lastDiagnostic = "Timeout interceptando botón de descarga en ${release.source}"
+                    lastDiagnostic = "Timeout navegando ${release.source} (bloqueo Cloudflare o cambio de página)"
                 }
                 resolved
             }
@@ -605,7 +605,8 @@ class MainActivity : AppCompatActivity() {
                 delay(2500)
             }
 
-            txtStatus.text = "Instalando ${release.versionName} (${packageFile.length() / (1024 * 1024)} MB)..."
+            val tipo = if (packageKind == PackageKind.SPLIT_BUNDLE) "Bundle XAPK" else "APK único"
+            txtStatus.text = "Instalando $tipo ${release.versionName} (${packageFile.length() / (1024 * 1024)} MB)..."
             if (packageKind == PackageKind.SPLIT_BUNDLE) {
                 installSplitBundle(packageFile)
             } else {
@@ -636,33 +637,39 @@ class MainActivity : AppCompatActivity() {
                     }
                     return true
                 }
+            }
 
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    if (url != null) lastPageUrl = url
-                    lifecycleScope.launch {
-                        delay(3500)
-                        if (!cont.isActive) return@launch
-                        val autoClickJs = """
-                            (function() {
-                                var variantLink = document.querySelector("div.variants-table a.accent_color, a[href*='-android-apk-download/']");
-                                if (variantLink && !document.querySelector("a.downloadButton")) {
-                                    variantLink.click();
-                                    return "variant";
-                                }
-                                var dlBtn = document.querySelector("a#download_link, a.download-start-btn, a.downloadButton, a[href*='download.php?id=']");
-                                if (dlBtn) {
-                                    dlBtn.click();
-                                    return "download";
-                                }
-                                var hereLink = document.querySelector("a[data-google-vignette='false'][href*='download'], p a[href*='download.php']");
-                                if (hereLink) {
-                                    hereLink.click();
-                                    return "here";
-                                }
-                                return "waiting";
-                            })();
-                        """.trimIndent()
-                        activeWebView.evaluateJavascript(autoClickJs, null)
+            lifecycleScope.launch {
+                var step = 0
+                while (cont.isActive && step < 22) {
+                    delay(2500)
+                    step++
+                    if (!cont.isActive) break
+                    val autoClickJs = """
+                        (function() {
+                            var hereLink = document.querySelector("a[data-google-vignette='false'][href*='download.php'], p a[href*='download.php?id='], a[href*='/wp-content/themes/APKMirror/download.php']");
+                            if (hereLink) {
+                                hereLink.click();
+                                return "clicked_here";
+                            }
+                            var dlBtn = document.querySelector("a.downloadButton, a#download_link, a.download-start-btn, a.da-download-btn");
+                            if (dlBtn) {
+                                dlBtn.click();
+                                return "clicked_download";
+                            }
+                            var variantLink = document.querySelector("div.variants-table div.table-row a.accent_color, a[href*='-android-apk-download/']");
+                            if (variantLink) {
+                                variantLink.click();
+                                return "clicked_variant";
+                            }
+                            return "waiting_cf";
+                        })();
+                    """.trimIndent()
+                    activeWebView.evaluateJavascript(autoClickJs) { res ->
+                        val cleanRes = res?.replace("\"", "") ?: ""
+                        if (cleanRes.startsWith("clicked_")) {
+                            txtStatus.text = "Avanzando descarga ($cleanRes - paso $step)..."
+                        }
                     }
                 }
             }
@@ -851,3 +858,4 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
+
