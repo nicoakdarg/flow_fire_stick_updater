@@ -101,3 +101,10 @@ El APK generado queda en:
 - [ ] **Modularizar recursos y UI**: mover textos hardcodeados en español a `res/values/strings.xml` y desacoplar la construcción de vistas programáticas de [`MainActivity.kt`](app/src/main/java/com/nicolas/flowupdater/MainActivity.kt).
 - [ ] **Ampliar cobertura de pruebas**: sumar tests con `MockWebServer` para `DownloadEngine` y `ReleaseRepository`, y tests instrumentados de `ApkInstallerEngine` en Android/Fire OS.
 - [ ] **Endurecer política de red**: reemplazar `android:usesCleartextTraffic="true"` en [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml) por un `network_security_config.xml` restrictivo (o exigir HTTPS estricto si las fuentes lo permiten).
+
+---
+
+## Contribuciones
+
+- Los **forks** son bienvenidos.
+- No se aceptan cambios directos al repositorio sin autorización: toda propuesta debe enviarse mediante **Pull Request** hacia `main`, sujeto a validación automática (`build`) y revisión/aprobación de `@nicoakdarg`.
