@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
@@ -26,7 +27,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -76,13 +76,17 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var txtStatus: TextView
     private lateinit var txtInstalled: TextView
+    private lateinit var listScroll: ScrollView
     private lateinit var listContainer: LinearLayout
     private lateinit var progressBar: ProgressBar
+    private lateinit var browserPanel: LinearLayout
     private lateinit var activeWebView: WebView
+    private lateinit var btnCloseBrowser: Button
 
     private var pendingFallbackBaseApk: File? = null
     private var pendingAllApks: List<File> = emptyList()
     private var currentInstallStage: Int = 0
+    private var activeBrowserCancelCallback: (() -> Unit)? = null
 
     private val fireTvUserAgent =
         "Mozilla/5.0 (Linux; Android 11; AFTMM Build/RS8149) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -115,6 +119,26 @@ class MainActivity : AppCompatActivity() {
         checkInstalledFlow()
     }
 
+    override fun onBackPressed() {
+        if (browserPanel.visibility == View.VISIBLE) {
+            if (activeWebView.canGoBack()) {
+                activeWebView.goBack()
+            } else {
+                closeInteractiveBrowser()
+            }
+            return
+        }
+        super.onBackPressed()
+    }
+
+    private fun closeInteractiveBrowser() {
+        activeWebView.stopLoading()
+        browserPanel.visibility = View.GONE
+        listScroll.visibility = View.VISIBLE
+        activeBrowserCancelCallback?.invoke()
+        activeBrowserCancelCallback = null
+    }
+
     private fun handleInstallerIntent(intent: Intent?): Boolean {
         if (intent == null) return false
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)
@@ -143,7 +167,6 @@ class MainActivity : AppCompatActivity() {
             }
             else -> {
                 val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Código $status"
-                // Conflicto de firma con versión previa: pedir desinstalar y reintentar la misma etapa
                 if (msg.contains("INCOMPATIBLE", ignoreCase = true) || msg.contains("DOWNGRADE", ignoreCase = true)) {
                     val installed = getInstalledFlowPackage()
                     if (installed != null) {
@@ -153,7 +176,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // Cascada automática de motores si la sesión actual falló
                 val baseApk = pendingFallbackBaseApk
                 if (currentInstallStage == 1 && pendingAllApks.size > 1 && baseApk != null && baseApk.exists()) {
                     txtStatus.text = "Reintentando instalación solo con APK Base (Motor 2/3)..."
@@ -201,52 +223,36 @@ class MainActivity : AppCompatActivity() {
     private fun setupUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 32, 48, 32)
+            setPadding(40, 24, 40, 24)
             setBackgroundColor(0xFF10141D.toInt())
-        }
-
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
         }
 
         val title = TextView(this).apply {
             text = "Flow Updater — Fire TV 4K"
-            textSize = 24f
+            textSize = 22f
             setTextColor(0xFFFFFFFF.toInt())
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-
-        activeWebView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(1, 1)
-            alpha = 0.01f
-            isFocusable = false
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.userAgentString = fireTvUserAgent
-        }
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(activeWebView, true)
-
-        headerRow.addView(title)
-        headerRow.addView(activeWebView)
 
         txtInstalled = TextView(this).apply {
-            textSize = 16f
+            textSize = 15f
             setTextColor(0xFF4ADE80.toInt())
-            setPadding(0, 8, 0, 16)
+            setPadding(0, 6, 0, 12)
         }
 
         val btnRefresh = Button(this).apply {
             text = "Buscar últimas 10 versiones"
             isFocusable = true
-            setOnClickListener { fetchLatestVersions() }
+            setOnClickListener {
+                if (browserPanel.visibility == View.VISIBLE) closeInteractiveBrowser()
+                fetchLatestVersions()
+            }
         }
 
         txtStatus = TextView(this).apply {
             text = "Listo"
             textSize = 14f
             setTextColor(0xFF94A3B8.toInt())
-            setPadding(0, 12, 0, 12)
+            setPadding(0, 10, 0, 10)
         }
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -254,18 +260,62 @@ class MainActivity : AppCompatActivity() {
             progress = 0
         }
 
-        val scroll = ScrollView(this)
+        // Panel interactivo visible para Cloudflare / APKPure / APKMirror
+        browserPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        btnCloseBrowser = Button(this).apply {
+            text = "Cancelar navegación y volver a la lista"
+            isFocusable = true
+            setOnClickListener { closeInteractiveBrowser() }
+        }
+
+        activeWebView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.userAgentString = fireTvUserAgent
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(activeWebView, true)
+
+        browserPanel.addView(btnCloseBrowser)
+        browserPanel.addView(activeWebView)
+
+        listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
         listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        scroll.addView(listContainer)
+        listScroll.addView(listContainer)
 
-        root.addView(headerRow)
+        root.addView(title)
         root.addView(txtInstalled)
         root.addView(btnRefresh)
         root.addView(txtStatus)
         root.addView(progressBar)
-        root.addView(scroll)
+        root.addView(browserPanel)
+        root.addView(listScroll)
 
         setContentView(root)
     }
@@ -476,10 +526,11 @@ class MainActivity : AppCompatActivity() {
                 )
                 .take(10)
 
-            txtStatus.text = "Últimas ${sortedReleases.size} versiones (más reciente primero):"
+            txtStatus.text = "Últimas ${sortedReleases.size} versiones (Catálogo TV = descarga directa en 1 clic):"
             sortedReleases.forEachIndexed { index, release ->
+                val modoTag = if (release.isDirectDownload) "Directo 1-Clic" else "Navegador"
                 val itemBtn = Button(this@MainActivity).apply {
-                    text = "${index + 1}. Flow Android TV ${release.versionName}  •  ${release.releaseDate}  [${release.source}]"
+                    text = "${index + 1}. Flow TV ${release.versionName}  •  ${release.releaseDate}  [${release.source} • $modoTag]"
                     isFocusable = true
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -557,19 +608,19 @@ class MainActivity : AppCompatActivity() {
             var lastDiagnostic = ""
 
             val downloadedFile: File? = if (release.isDirectDownload) {
-                txtStatus.text = "Descargando ${release.versionName} (directo)..."
+                txtStatus.text = "Descargando ${release.versionName} directo desde Catálogo TV..."
                 withContext(Dispatchers.IO) {
-                    val (f, err) = downloadViaOkHttp(release.targetUrl, "https://apkpure.com/", "")
+                    val (f, err) = downloadViaOkHttp(release.targetUrl, "", "")
                     lastDiagnostic = err
                     if (f != null && hasZipMagicBytes(f)) f else null
                 }
             } else {
-                txtStatus.text = "Navegando ${release.source} (puede tardar 15-30s)..."
-                val captured1 = withTimeoutOrNull(65_000L) { captureDownloadViaBrowser(release.targetUrl) }
+                txtStatus.text = "Toca el botón de descarga en la página de ${release.source} (la captura es automática)..."
+                val captured1 = captureDownloadInteractively(release.targetUrl)
 
                 var resolved: File? = null
                 if (captured1 != null) {
-                    txtStatus.text = "Descargando binario desde ${release.source}..."
+                    txtStatus.text = "Descargando binario capturado desde ${release.source}..."
                     resolved = withContext(Dispatchers.IO) {
                         val (f, err) = downloadViaOkHttp(captured1.url, captured1.referer, captured1.cookies)
                         lastDiagnostic = err
@@ -580,7 +631,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (resolved == null) {
-                        txtStatus.text = "Reintentando con motor nativo de descargas..."
+                        txtStatus.text = "Reintentando descarga con motor nativo del sistema..."
                         resolved = withContext(Dispatchers.IO) {
                             val (dmFile, dmErr) = downloadViaSystemDownloadManager(captured1)
                             lastDiagnostic = dmErr
@@ -588,14 +639,14 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } else {
-                    lastDiagnostic = "Timeout navegando ${release.source}"
+                    lastDiagnostic = "Navegación cancelada por el usuario"
                 }
                 resolved
             }
 
             if (downloadedFile == null) {
                 cleanTempUpdates()
-                txtStatus.text = "Fallo en ${release.source}: $lastDiagnostic. Temporales limpiados."
+                txtStatus.text = "Fallo en ${release.source}: $lastDiagnostic."
                 return@launch
             }
 
@@ -603,15 +654,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun captureDownloadViaBrowser(startUrl: String): CapturedDownload? =
+    private suspend fun captureDownloadInteractively(startUrl: String): CapturedDownload? =
         suspendCancellableCoroutine { cont ->
             var lastPageUrl = startUrl
+
+            listScroll.visibility = View.GONE
+            browserPanel.visibility = View.VISIBLE
+            activeWebView.requestFocus()
+
+            activeBrowserCancelCallback = {
+                if (cont.isActive) cont.resume(null)
+            }
 
             activeWebView.setDownloadListener { downloadUrl, userAgent, _, _, _ ->
                 if (cont.isActive) {
                     val cookies = CookieManager.getInstance().getCookie(downloadUrl)
                         ?: CookieManager.getInstance().getCookie(lastPageUrl)
                         ?: ""
+                    browserPanel.visibility = View.GONE
+                    listScroll.visibility = View.VISIBLE
+                    activeBrowserCancelCallback = null
                     cont.resume(CapturedDownload(downloadUrl, userAgent, cookies, lastPageUrl))
                 }
             }
@@ -624,32 +686,6 @@ class MainActivity : AppCompatActivity() {
                         return false
                     }
                     return true
-                }
-            }
-
-            lifecycleScope.launch {
-                var step = 0
-                while (cont.isActive && step < 22) {
-                    delay(2500)
-                    step++
-                    if (!cont.isActive) break
-                    val autoClickJs = """
-                        (function() {
-                            var hereLink = document.querySelector("a[data-google-vignette='false'][href*='download.php'], p a[href*='download.php?id='], a[href*='/wp-content/themes/APKMirror/download.php']");
-                            if (hereLink) { hereLink.click(); return "clicked_here"; }
-                            var dlBtn = document.querySelector("a.downloadButton, a#download_link, a.download-start-btn, a.da-download-btn");
-                            if (dlBtn) { dlBtn.click(); return "clicked_download"; }
-                            var variantLink = document.querySelector("div.variants-table div.table-row a.accent_color, a[href*='-android-apk-download/']");
-                            if (variantLink) { variantLink.click(); return "clicked_variant"; }
-                            return "waiting_cf";
-                        })();
-                    """.trimIndent()
-                    activeWebView.evaluateJavascript(autoClickJs) { res ->
-                        val cleanRes = res?.replace("\"", "") ?: ""
-                        if (cleanRes.startsWith("clicked_")) {
-                            txtStatus.text = "Avanzando descarga ($cleanRes - paso $step)..."
-                        }
-                    }
                 }
             }
 
@@ -677,11 +713,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val contentLength = body.contentLength()
+                var totalRead = 0L
                 body.byteStream().use { input ->
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(8192)
                         var bytesRead: Int
-                        var totalRead = 0L
                         while (input.read(buffer).also { bytesRead = it } != -1) {
                             output.write(buffer, 0, bytesRead)
                             totalRead += bytesRead
@@ -691,6 +727,9 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                }
+                if (contentLength > 0 && totalRead < contentLength) {
+                    return Pair(null, "Descarga incompleta ($totalRead de $contentLength bytes)")
                 }
                 Pair(tempFile, "OK (${tempFile.length() / 1024} KB)")
             }
@@ -747,26 +786,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun parseAndValidateSingleApk(apkFile: File): ParsedApkUnit? {
         return try {
+            var hasManifest = false
             ZipInputStream(apkFile.inputStream()).use { zis ->
                 var entry = zis.nextEntry
                 val buf = ByteArray(8192)
                 while (entry != null) {
+                    if (entry.name == "AndroidManifest.xml") hasManifest = true
                     while (zis.read(buf) != -1) { }
                     entry = zis.nextEntry
                 }
             }
-            val flags = PackageManager.GET_ACTIVITIES
+            if (!hasManifest) return null
+
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+                packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0L))
             } else {
                 @Suppress("DEPRECATION")
-                packageManager.getPackageArchiveInfo(apkFile.absolutePath, flags)
-            } ?: return null
+                packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
 
-            val appInfo = info.applicationInfo
-            val minSdk = if (appInfo != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) appInfo.minSdkVersion else 1
-            val isBase = !info.activities.isNullOrEmpty() || (!apkFile.name.lowercase().startsWith("config.") && !apkFile.name.lowercase().contains("split_config"))
-            ParsedApkUnit(apkFile, info.packageName, isBase, minSdk)
+            val lower = apkFile.name.lowercase()
+            val isBaseByName = !lower.startsWith("config.") && !lower.contains("split_config")
+
+            if (info != null) {
+                val appInfo = info.applicationInfo
+                val minSdk = if (appInfo != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) appInfo.minSdkVersion else 1
+                ParsedApkUnit(apkFile, info.packageName ?: "", isBaseByName, minSdk)
+            } else {
+                ParsedApkUnit(apkFile, "", isBaseByName, 1)
+            }
         } catch (_: Exception) {
             null
         }
@@ -775,13 +823,12 @@ class MainActivity : AppCompatActivity() {
     private fun installUniversalPackage(downloadedFile: File, versionLabel: String) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                withContext(Dispatchers.Main) { txtStatus.text = "Analizando estructura del paquete $versionLabel..." }
+                withContext(Dispatchers.Main) { txtStatus.text = "Analizando estructura de $versionLabel (${downloadedFile.length() / (1024 * 1024)} MB)..." }
                 val workDir = File(cacheDir, "updates/unpacked").apply {
                     deleteRecursively()
                     mkdirs()
                 }
 
-                // Determinar si es APK directo o contenedor XAPK/APKM/ZIP
                 var hasRootManifest = false
                 val extractedApks = mutableListOf<File>()
                 val zipEntries = mutableListOf<String>()
@@ -824,7 +871,7 @@ class MainActivity : AppCompatActivity() {
                 if (parsedUnits.isEmpty()) {
                     cleanTempUpdates()
                     withContext(Dispatchers.Main) {
-                        txtStatus.text = "APK corrupto, truncado o ilegible por Android ${Build.VERSION.RELEASE}."
+                        txtStatus.text = "ZIP truncado o sin AndroidManifest.xml (${downloadedFile.length() / 1024} KB)."
                     }
                     return@launch
                 }
@@ -838,7 +885,6 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                // Deduplicar splits conflictivos de CPU y densidad
                 val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull()?.replace("-", "_") ?: "armeabi_v7a"
                 val allAbis = listOf("armeabi_v7a", "arm64_v8a", "x86", "x86_64")
                 val allDpis = listOf("ldpi", "mdpi", "tvdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi")
@@ -860,7 +906,6 @@ class MainActivity : AppCompatActivity() {
 
                 val finalApks = listOf(baseUnit.file) + keptCpu + keptDpi + otherSplits
 
-                // Copiar APK base a directorio externo accesible para fallback de Motor 3
                 val extBase = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "flow_fallback_base.apk")
                 baseUnit.file.copyTo(extBase, overwrite = true)
 
@@ -868,8 +913,9 @@ class MainActivity : AppCompatActivity() {
                 pendingAllApks = finalApks
                 currentInstallStage = 1
 
+                val labelPkg = baseUnit.packageName.ifEmpty { "Flow TV" }
                 withContext(Dispatchers.Main) {
-                    txtStatus.text = "Instalando ${baseUnit.packageName} (${finalApks.size} archivo/s, Motor 1/3)..."
+                    txtStatus.text = "Instalando $labelPkg (${finalApks.size} archivo/s, Motor 1/3)..."
                     launchSessionInstall(finalApks, baseUnit.packageName)
                 }
             } catch (e: Exception) {
